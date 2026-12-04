@@ -33,25 +33,16 @@
 
 package org.megamek.launcher.gui;
 
+import org.megamek.launcher.channel.*;
 import org.megamek.launcher.design.swing.TokenPanel;
 import org.megamek.launcher.design.swing.TokenTooltips;
-
+import org.megamek.launcher.diagnostics.BugReport;
+import org.megamek.launcher.diagnostics.SanitizedErrors;
 import org.megamek.launcher.gui.AutomaticInstallationChecks.InstallationCheck;
 import org.megamek.launcher.internationalization.I18n;
 import org.megamek.launcher.internationalization.LocalizedIOException;
 import org.megamek.launcher.internationalization.LocalizedText;
-
-import org.megamek.launcher.channel.ChannelCatalog;
-import org.megamek.launcher.channel.ChannelPreference;
-import org.megamek.launcher.channel.ChannelPreferenceStore;
-import org.megamek.launcher.channel.ChannelUpdateChecker;
-import org.megamek.launcher.channel.FollowChannel;
-import org.megamek.launcher.channel.SuiteReleaseRecord;
-import org.megamek.launcher.channel.QuickInstallOption;
-import org.megamek.launcher.channel.QuickInstallSnapshot;
-import org.megamek.launcher.channel.SelectedChannelReleaseCatalog;
-import org.megamek.launcher.diagnostics.BugReport;
-import org.megamek.launcher.diagnostics.SanitizedErrors;
+import org.megamek.launcher.launch.GameCrash;
 import org.megamek.launcher.launch.LaunchObserver;
 import org.megamek.launcher.launch.LaunchOptions;
 import org.megamek.launcher.launch.LaunchOptionsStore;
@@ -66,51 +57,10 @@ import org.megamek.launcher.registry.InstallationRecord;
 import org.megamek.launcher.registry.RegistryData;
 import org.megamek.launcher.release.OfficialRepository;
 import org.megamek.launcher.release.ReleaseCatalog;
-import org.megamek.launcher.update.OwnershipPolicy;
-import org.megamek.launcher.update.ImportedCopyAdoptionService;
-import org.megamek.launcher.update.InstallationRepairService;
-import org.megamek.launcher.update.PreparedAdoption;
-import org.megamek.launcher.update.PreparedUpdate;
-import org.megamek.launcher.update.UpdatePreviewService;
-import org.megamek.launcher.update.RealUpdateService;
-import org.megamek.launcher.update.UninstallService;
-import org.megamek.launcher.update.LauncherSelfUpdate;
+import org.megamek.launcher.update.*;
 
-import javax.swing.BorderFactory;
-import javax.swing.Box;
-import javax.swing.BoxLayout;
-import javax.swing.DefaultListModel;
-import javax.swing.JButton;
-import javax.swing.JCheckBox;
-import javax.swing.JComboBox;
-import javax.swing.JComponent;
-import javax.swing.JDialog;
-import javax.swing.JFileChooser;
-import javax.swing.JFrame;
-import javax.swing.JLabel;
-import javax.swing.JList;
-import javax.swing.JMenu;
-import javax.swing.JMenuItem;
-import javax.swing.JOptionPane;
-import javax.swing.JPanel;
-import javax.swing.JPopupMenu;
-import javax.swing.JScrollPane;
-import javax.swing.Scrollable;
-import javax.swing.JTextArea;
-import javax.swing.JTextField;
-import javax.swing.ListSelectionModel;
-import javax.swing.SwingUtilities;
-import javax.swing.SwingWorker;
-import javax.swing.WindowConstants;
-import java.awt.BorderLayout;
-import java.awt.Color;
-import java.awt.Component;
-import java.awt.Container;
-import java.awt.Dimension;
-import java.awt.Font;
-import java.awt.Rectangle;
-import java.awt.Toolkit;
-import java.awt.Window;
+import javax.swing.*;
+import java.awt.*;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.KeyEvent;
 import java.awt.event.WindowAdapter;
@@ -125,14 +75,8 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.text.NumberFormat;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
+import java.util.*;
 import java.util.List;
-import java.util.HashSet;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -148,7 +92,7 @@ public final class LauncherFrame extends JFrame {
     private static final DateTimeFormatter NEWS_DATE =
             DateTimeFormatter.ofPattern("MMM d, uuuu", Locale.ENGLISH);
     static final String DISCORD_INVITE_URL = "https://discord.gg/megamek";
-    static final String PLAY_ONLINE_URL = "https://megamek.games/";
+    static final String PLAY_ONLINE_URL = "https://megamek.org/dedicated-servers/";
     static final String MEKBAY_URL = "https://mekbay.com/";
     static final String FIRST_CORE_BUILD = "0.51.1";
     static final String RETIRED_CHANNEL_STATUS = I18n.getTextAt(BUNDLE, "LauncherFrame.retiredChannelStatus");
@@ -176,12 +120,16 @@ public final class LauncherFrame extends JFrame {
     private QuickInstallSnapshot firstLaunchSnapshot;
     private boolean showExperimental;
     private final LatestSettingSave<Boolean> showExperimentalSave;
+    private volatile boolean experimentalLauncherUpdates;
+    private final LatestSettingSave<Boolean> experimentalLauncherUpdatesSave;
     private boolean playIntro;
     /** The window waits to be shown until Home has loaded, when the intro is off. */
     private boolean showWhenLoaded;
     private final LatestSettingSave<Boolean> playIntroSave;
     /** The saved language, or {@code null} for the system language; it applies on the next start. */
     private String language;
+    /** The language saved when this window opened, which is the one it shows. */
+    private final String openedLanguage;
     private final LatestSettingSave<String> languageSave;
     private String firstLaunchMetadataFailure;
     /** The last version check worked but nothing offered has been released yet. */
@@ -236,11 +184,11 @@ public final class LauncherFrame extends JFrame {
 
     public LauncherFrame(LauncherServices services) {
         this(services, new SwingExistingImportPrompts(),
-                new SwingNormalInstallLocationPrompts(), new LauncherNewsFeed());
+                new SwingNormalInstallLocationPrompts(services), new LauncherNewsFeed());
     }
 
     LauncherFrame(LauncherServices services, ExistingImportPrompts existingImportPrompts) {
-        this(services, existingImportPrompts, new SwingNormalInstallLocationPrompts(),
+        this(services, existingImportPrompts, new SwingNormalInstallLocationPrompts(services),
                 new LauncherNewsFeed());
     }
 
@@ -252,7 +200,7 @@ public final class LauncherFrame extends JFrame {
 
     LauncherFrame(LauncherServices services, LauncherNewsFeed newsFeed) {
         this(services, new SwingExistingImportPrompts(),
-                new SwingNormalInstallLocationPrompts(), newsFeed);
+                new SwingNormalInstallLocationPrompts(services), newsFeed);
     }
 
     private LauncherFrame(LauncherServices services,
@@ -264,9 +212,13 @@ public final class LauncherFrame extends JFrame {
         this.launcherUpdater = new LauncherSelfUpdate(services.releaseTransport());
         this.showExperimental = services.showExperimental();
         this.showExperimentalSave = new LatestSettingSave<>(services::saveShowExperimental);
+        this.experimentalLauncherUpdates = services.experimentalLauncherUpdates();
+        this.experimentalLauncherUpdatesSave =
+                new LatestSettingSave<>(services::saveExperimentalLauncherUpdates);
         this.playIntro = services.playIntro();
         this.playIntroSave = new LatestSettingSave<>(services::savePlayIntro);
         this.language = services.language();
+        this.openedLanguage = language;
         this.languageSave = new LatestSettingSave<>(services::saveLanguage);
         curtain.setIntro(playIntro);
         this.newsFeed = newsFeed;
@@ -2108,13 +2060,18 @@ public final class LauncherFrame extends JFrame {
 
     /**
      * The Core package to offer from the Installations header, or {@code null} once any present
-     * copy follows Core. The package covers every program the registered copies provide.
+     * copy follows Core. The package covers every program the present registered copies provide;
+     * a copy whose folder is gone does not count, so with no present copies it is MekHQ.
      */
     private OfficialRepository coreInstallRepository() {
         Set<String> keys = new java.util.HashSet<>();
         for (InstallationRecord record : state.registry().installations()) {
             LauncherServices.InstallationStatus status = installationLocalStatus(record);
-            if (status != null && !status.missing() && hasFixedChannel(status)
+            boolean isPresent = status != null && !status.missing();
+            if (!isPresent) {
+                continue;
+            }
+            if (hasFixedChannel(status)
                     && status.channelPreference().preference().channel() == FollowChannel.CORE) {
                 return null;
             }
@@ -2924,13 +2881,17 @@ public final class LauncherFrame extends JFrame {
         } else if (launcherSettings != null) {
             left.add(appearanceSection());
             left.add(Box.createVerticalStrut(guiScale.space("lg")));
-            left.add(releasesSection());
+            left.add(releasesSection(utilityButtons));
             left.add(Box.createVerticalStrut(guiScale.space("lg")));
             JPanel java = settingsSection("GameJava", I18n.getTextAt(BUNDLE, "LauncherFrame.gameJava"));
-            JLabel runtime = new JLabel(I18n.getFormattedTextAt(BUNDLE, "LauncherFrame.javaVersion",
-                    String.valueOf(launcherSettings.defaultJavaFeature())));
+            IOException javaProblem = launcherSettings.defaultJavaProblem();
+            JLabel runtime = new JLabel(javaProblem == null
+                    ? I18n.getFormattedTextAt(BUNDLE, "LauncherFrame.javaVersion",
+                            String.valueOf(launcherSettings.defaultJavaFeature()))
+                    : I18n.getTextAt(BUNDLE, "LauncherFrame.gameJavaUnavailable"));
             runtime.setName("defaultJavaStatus");
-            runtime.setForeground(FirstLaunchPanel.TEXT);
+            runtime.setForeground(javaProblem == null ? FirstLaunchPanel.TEXT : LauncherTheme.WARNING);
+            if (javaProblem != null) runtime.setToolTipText(errorDetail(javaProblem));
             runtime.setAlignmentX(Component.LEFT_ALIGNMENT);
             java.add(runtime);
             java.add(Box.createVerticalStrut(guiScale.space("xs")));
@@ -2984,18 +2945,6 @@ public final class LauncherFrame extends JFrame {
             diagnosticActions.add(report);
             diagnostics.add(diagnosticActions);
             left.add(diagnostics);
-            if (LauncherSelfUpdate.available() || LauncherSelfUpdate.notifyOnly()) {
-                left.add(Box.createVerticalStrut(guiScale.space("lg")));
-                JPanel updater = settingsSection("LauncherUpdate",
-                        I18n.getTextAt(BUNDLE, "LauncherFrame.launcherUpdate"));
-                JButton check = homeButton(I18n.getTextAt(BUNDLE, "LauncherFrame.checkForLauncherUpdate"),
-                        "checkLauncherUpdateButton");
-                check.setAlignmentX(Component.LEFT_ALIGNMENT);
-                check.addActionListener(event -> checkLauncherUpdate(true));
-                utilityButtons.add(check);
-                updater.add(check);
-                left.add(updater);
-            }
         } else {
             JLabel unavailable = new JLabel(I18n.getTextAt(BUNDLE, "LauncherFrame.settingsUnreadable"));
             unavailable.setName("settingsErrorMessage");
@@ -3158,25 +3107,77 @@ public final class LauncherFrame extends JFrame {
                 I18n.getTextAt(BUNDLE, "LauncherFrame.appearance"));
         LauncherAppearance current = LauncherAppearance.current();
         JLabel themeLabel = mutedSettingsLabel(I18n.getTextAt(BUNDLE, "LauncherFrame.theme"));
-        section.add(themeLabel);
-        section.add(Box.createVerticalStrut(guiScale.space("xs")));
         StyledComboBox<LauncherAppearance.Theme> theme =
                 new StyledComboBox<>(LauncherAppearance.Theme.values(), guiScale);
         theme.setName("appearanceThemeCombo");
         theme.setSelectedItem(current.theme());
         theme.getAccessibleContext().setAccessibleName(I18n.getTextAt(BUNDLE, "LauncherFrame.theme"));
         themeLabel.setLabelFor(theme);
-        theme.setAlignmentX(Component.LEFT_ALIGNMENT);
-        Dimension themeSize = theme.getPreferredSize();
-        themeSize.width = Math.max(themeSize.width, guiScale.scaleForGUI(180));
-        theme.setPreferredSize(themeSize);
-        theme.setMaximumSize(themeSize);
         theme.addActionListener(event -> {
             if (theme.getSelectedItem() instanceof LauncherAppearance.Theme selected) {
                 applyAppearance(LauncherAppearance.current().withTheme(selected));
             }
         });
-        section.add(theme);
+        JLabel languageLabel = mutedSettingsLabel(I18n.getText("Settings.language"));
+        List<LanguageChoice> choices = new ArrayList<>();
+        choices.add(new LanguageChoice(null, I18n.getText("Settings.language.system")));
+        for (String tag : I18n.LOCALE_CHOICES) {
+            choices.add(new LanguageChoice(tag, LanguageChoice.nativeName(tag)));
+        }
+        StyledComboBox<LanguageChoice> languages =
+                new StyledComboBox<>(choices.toArray(LanguageChoice[]::new), guiScale);
+        languages.setName("languageCombo");
+        choices.stream().filter(choice -> java.util.Objects.equals(choice.tag(), language))
+                .findFirst().ifPresent(languages::setSelectedItem);
+        languages.getAccessibleContext().setAccessibleName(I18n.getText("Settings.language"));
+        languages.setToolTipText(I18n.getText("Settings.language.restart"));
+        languageLabel.setLabelFor(languages);
+        languages.addActionListener(event -> {
+            if (languages.getSelectedItem() instanceof LanguageChoice selected) {
+                applyLanguage(selected.tag());
+            }
+        });
+        // Both pickers share one width, narrow enough to sit side by side in a two-column Settings page.
+        int pickerWidth = Math.max(guiScale.scaleForGUI(160),
+                Math.max(theme.getPreferredSize().width, languages.getPreferredSize().width));
+        for (JComponent picker : List.of(theme, languages)) {
+            Dimension size = new Dimension(pickerWidth, picker.getPreferredSize().height);
+            picker.setPreferredSize(size);
+            picker.setMaximumSize(size);
+            picker.setAlignmentX(Component.LEFT_ALIGNMENT);
+        }
+        String restart = I18n.getText("Settings.language.restart")
+                .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        JLabel languageNote = mutedSettingsLabel(
+                "<html><body style='width:" + pickerWidth + "px'>" + restart + "</body></html>");
+        languageNote.setName("languageRestartNote");
+        languageNote.getAccessibleContext().setAccessibleName(I18n.getText("Settings.language.restart"));
+        languageNote.setBorder(BorderFactory.createEmptyBorder(guiScale.space("xs"), 0, 0, 0));
+        // Shown only once a new language is waiting for the next start, so it never pads the layout.
+        languageNote.setVisible(!java.util.Objects.equals(language, openedLanguage));
+        languages.addActionListener(event -> {
+            boolean pending = languages.getSelectedItem() instanceof LanguageChoice selected
+                    && !java.util.Objects.equals(selected.tag(), openedLanguage);
+            if (languageNote.isVisible() != pending) {
+                languageNote.setVisible(pending);
+                section.revalidate();
+                section.repaint();
+            }
+        });
+        JPanel pickers = new JPanel() {
+            @Override
+            public Dimension getMaximumSize() {
+                return getPreferredSize();
+            }
+        };
+        pickers.setLayout(new BoxLayout(pickers, BoxLayout.X_AXIS));
+        pickers.setName("appearancePickers");
+        pickers.setOpaque(false);
+        pickers.setAlignmentX(Component.LEFT_ALIGNMENT);
+        pickers.add(settingsField(themeLabel, theme, null));
+        pickers.add(Box.createHorizontalStrut(guiScale.space("xl")));
+        pickers.add(settingsField(languageLabel, languages, languageNote));
+        section.add(pickers);
         section.add(Box.createVerticalStrut(guiScale.space("md")));
         JCheckBox intro = new MapCheckBox(I18n.getTextAt(BUNDLE, "LauncherFrame.playIntro"),
                 playIntro, guiScale);
@@ -3189,38 +3190,25 @@ public final class LauncherFrame extends JFrame {
                 I18n.getTextAt(BUNDLE, "LauncherFrame.playIntroDescription"));
         intro.addActionListener(event -> applyPlayIntro(intro.isSelected()));
         section.add(intro);
-        section.add(Box.createVerticalStrut(guiScale.space("md")));
-        JLabel languageLabel = mutedSettingsLabel(I18n.getText("Settings.language"));
-        section.add(languageLabel);
-        section.add(Box.createVerticalStrut(guiScale.space("xs")));
-        List<LanguageChoice> choices = new ArrayList<>();
-        choices.add(new LanguageChoice(null, I18n.getText("Settings.language.system")));
-        for (String tag : I18n.LOCALE_CHOICES) {
-            choices.add(new LanguageChoice(tag, LanguageChoice.nativeName(tag)));
-        }
-        StyledComboBox<LanguageChoice> languages =
-                new StyledComboBox<>(choices.toArray(LanguageChoice[]::new), guiScale);
-        languages.setName("languageCombo");
-        choices.stream().filter(choice -> java.util.Objects.equals(choice.tag(), language))
-                .findFirst().ifPresent(languages::setSelectedItem);
-        languages.getAccessibleContext().setAccessibleName(I18n.getText("Settings.language"));
-        languageLabel.setLabelFor(languages);
-        languages.setAlignmentX(Component.LEFT_ALIGNMENT);
-        Dimension languageSize = languages.getPreferredSize();
-        languageSize.width = Math.max(languageSize.width, guiScale.scaleForGUI(180));
-        languages.setPreferredSize(languageSize);
-        languages.setMaximumSize(languageSize);
-        languages.addActionListener(event -> {
-            if (languages.getSelectedItem() instanceof LanguageChoice selected) {
-                applyLanguage(selected.tag());
-            }
-        });
-        section.add(languages);
-        section.add(Box.createVerticalStrut(guiScale.space("xs")));
-        JLabel languageNote = mutedSettingsLabel(I18n.getText("Settings.language.restart"));
-        languageNote.setName("languageRestartNote");
-        section.add(languageNote);
         return section;
+    }
+
+    /** A label over its control, with an optional note under it, aligned to the top of a row. */
+    private JPanel settingsField(JLabel label, JComponent control, JComponent note) {
+        JPanel field = new JPanel() {
+            @Override
+            public Dimension getMaximumSize() {
+                return getPreferredSize();
+            }
+        };
+        field.setLayout(new BoxLayout(field, BoxLayout.Y_AXIS));
+        field.setOpaque(false);
+        field.setAlignmentY(Component.TOP_ALIGNMENT);
+        field.add(label);
+        field.add(Box.createVerticalStrut(guiScale.space("xs")));
+        field.add(control);
+        if (note != null) field.add(note);
+        return field;
     }
 
     /** A Language choice; {@code tag} is {@code null} for the system language. */
@@ -3264,9 +3252,11 @@ public final class LauncherFrame extends JFrame {
         }.execute();
     }
 
-    private JPanel releasesSection() {
-        JPanel section = settingsSection("Releases",
-                I18n.getTextAt(BUNDLE, "LauncherFrame.releases"));
+    /** Game release choices and, on released launchers, the launcher's own updates, sharing one warning. */
+    private JPanel releasesSection(List<JButton> utilityButtons) {
+        boolean launcherUpdates = LauncherSelfUpdate.available() || LauncherSelfUpdate.notifyOnly();
+        JPanel section = settingsSection("Releases", I18n.getTextAt(BUNDLE,
+                launcherUpdates ? "LauncherFrame.releasesAndUpdates" : "LauncherFrame.releases"));
         JCheckBox experimental = new MapCheckBox(
                 I18n.getTextAt(BUNDLE, "LauncherFrame.showExperimentalReleases"),
                 showExperimental, guiScale);
@@ -3288,13 +3278,86 @@ public final class LauncherFrame extends JFrame {
             applyShowExperimental(requested);
         });
         section.add(experimental);
+        if (offersExperimentalLauncherUpdates(launcherUpdates, FlatpakSandbox.flathub())) {
+            section.add(Box.createVerticalStrut(guiScale.space("sm")));
+            section.add(experimentalLauncherUpdatesCheckbox());
+        }
         section.add(Box.createVerticalStrut(guiScale.space("xs")));
         JLabel warning = mutedSettingsLabel(
                 I18n.getTextAt(BUNDLE, "LauncherFrame.experimentalWarning"));
         warning.setName("experimentalReleasesWarning");
         warning.setForeground(LauncherTheme.WARNING);
         section.add(warning);
+        if (launcherUpdates) {
+            section.add(Box.createVerticalStrut(guiScale.space("lg")));
+            JButton check = homeButton(I18n.getTextAt(BUNDLE, "LauncherFrame.checkForLauncherUpdate"),
+                    "checkLauncherUpdateButton");
+            check.setAlignmentX(Component.LEFT_ALIGNMENT);
+            check.addActionListener(event -> checkLauncherUpdate(true));
+            utilityButtons.add(check);
+            section.add(check);
+        }
         return section;
+    }
+
+    /** Flathub publishes only Core launcher releases, so its app can't offer Experimental ones. */
+    static boolean offersExperimentalLauncherUpdates(boolean launcherUpdates, boolean flathub) {
+        return launcherUpdates && !flathub;
+    }
+
+    /** Opts this launcher into its own Experimental builds; turning it off waits for Core to catch up. */
+    private JCheckBox experimentalLauncherUpdatesCheckbox() {
+        JCheckBox experimental = new MapCheckBox(
+                I18n.getTextAt(BUNDLE, "LauncherFrame.experimentalLauncherUpdates"),
+                experimentalLauncherUpdates, guiScale);
+        experimental.setName("experimentalLauncherUpdatesCheckbox");
+        experimental.setOpaque(false);
+        experimental.setAlignmentX(Component.LEFT_ALIGNMENT);
+        experimental.setBorder(BorderFactory.createEmptyBorder());
+        experimental.setMargin(new java.awt.Insets(0, 0, 0, 0));
+        experimental.setToolTipText(
+                I18n.getTextAt(BUNDLE, "LauncherFrame.experimentalLauncherUpdatesDescription"));
+        experimental.getAccessibleContext().setAccessibleDescription(
+                I18n.getTextAt(BUNDLE, "LauncherFrame.experimentalLauncherUpdatesDescription"));
+        experimental.addActionListener(event -> {
+            boolean requested = experimental.isSelected();
+            if (requested && !experimentalLauncherUpdates && !LauncherAlertDialog.showConfirm(this, guiScale,
+                    I18n.getTextAt(BUNDLE, "LauncherFrame.experimentalLauncherConfirmTitle"),
+                    I18n.getTextAt(BUNDLE, "LauncherFrame.experimentalLauncherConfirmMessage"),
+                    I18n.getTextAt(BUNDLE, "LauncherFrame.experimentalLauncherConfirm"))) {
+                experimental.setSelected(false);
+                return;
+            }
+            applyExperimentalLauncherUpdates(requested);
+        });
+        return experimental;
+    }
+
+    private void applyExperimentalLauncherUpdates(boolean requested) {
+        if (requested == experimentalLauncherUpdates) return;
+        experimentalLauncherUpdates = requested;
+        long revision = experimentalLauncherUpdatesSave.request();
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() throws Exception {
+                experimentalLauncherUpdatesSave.saveIfLatest(revision, requested);
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    get();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } catch (java.util.concurrent.ExecutionException failure) {
+                    if (isDisplayable()) {
+                        showError(LocalizedText.of(BUNDLE, "LauncherFrame.launcherUpdateSettingNotSaved"),
+                                failure.getCause());
+                    }
+                }
+            }
+        }.execute();
     }
 
     /** Changes only what is offered; the quick-install catalog is reloaded on next use. */
@@ -3606,7 +3669,7 @@ public final class LauncherFrame extends JFrame {
         online.getAccessibleContext().setAccessibleDescription(
                 I18n.getTextAt(BUNDLE, "LauncherFrame.playOnlineDescription"));
         online.addActionListener(event -> openWebsite(
-                java.net.URI.create(PLAY_ONLINE_URL), "megamek.games"));
+                java.net.URI.create(PLAY_ONLINE_URL), "megamek.org"));
         return List.of(discord, online);
     }
 
@@ -3744,9 +3807,10 @@ public final class LauncherFrame extends JFrame {
             checkLauncherRelease(explicit);
             return;
         }
+        boolean experimental = experimentalLauncherUpdates;
         run(I18n.getTextAt(BUNDLE, "LauncherFrame.checkingLauncherRelease"), () -> services.checkLauncherUpdate(
                 LauncherSelfUpdate.consumeReport(launcherUpdateReport(), LauncherSelfUpdate.currentVersion()),
-                launcherUpdater::check), checked -> curtain.whenUncovered(() -> {
+                () -> launcherUpdater.check(experimental)), checked -> curtain.whenUncovered(() -> {
             if (checked.pending()) {
                 setLauncherUpdateStatus(explicit, checked.message());
                 if (explicit) LauncherAlertDialog.showMessage(this, guiScale,
@@ -3813,7 +3877,10 @@ public final class LauncherFrame extends JFrame {
 
     /** Copies that can't update in place link a newer release to its page instead. */
     private void checkLauncherRelease(boolean explicit) {
-        run(I18n.getTextAt(BUNDLE, "LauncherFrame.checkingLauncherRelease"), launcherUpdater::checkRelease,
+        // The setting is hidden in the Flathub app, but may still be on from before it moved there.
+        boolean experimental = experimentalLauncherUpdates && !FlatpakSandbox.flathub();
+        run(I18n.getTextAt(BUNDLE, "LauncherFrame.checkingLauncherRelease"),
+                () -> launcherUpdater.checkRelease(experimental),
                 release -> curtain.whenUncovered(() -> {
             if (release == null) {
                 setLauncherUpdateStatus(explicit, I18n.getTextAt(BUNDLE, "LauncherFrame.launcherUpToDate"));
@@ -3835,11 +3902,25 @@ public final class LauncherFrame extends JFrame {
     }
 
     static boolean confirmLauncherDownload(Window owner, GuiScale scale, LauncherSelfUpdate.Release release) {
-        return LauncherAlertDialog.showConfirm(owner, scale,
-                I18n.getTextAt(BUNDLE, "LauncherFrame.updateMegaMekLauncher"),
-                I18n.getFormattedTextAt(BUNDLE, "LauncherFrame.launcherDownloadPrompt",
-                        String.valueOf(release.version())),
+        String title = I18n.getTextAt(BUNDLE, "LauncherFrame.updateMegaMekLauncher");
+        if (FlatpakSandbox.flathub()) {
+            LauncherAlertDialog.showMessage(owner, scale, title, launcherFlathubUpdatePrompt(release.version()));
+            return false;
+        }
+        return LauncherAlertDialog.showConfirm(owner, scale, title,
+                launcherDownloadPrompt(release.version(), FlatpakSandbox.active()),
                 I18n.getTextAt(BUNDLE, "LauncherFrame.openReleasePage"));
+    }
+
+    static String launcherFlathubUpdatePrompt(String version) {
+        return I18n.getFormattedTextAt(BUNDLE, "LauncherFrame.launcherFlathubUpdatePrompt", version,
+                FlatpakSandbox.FLATHUB_ID);
+    }
+
+    static String launcherDownloadPrompt(String version, boolean flatpak) {
+        return flatpak
+                ? I18n.getFormattedTextAt(BUNDLE, "LauncherFrame.launcherFlatpakDownloadPrompt", version)
+                : I18n.getFormattedTextAt(BUNDLE, "LauncherFrame.launcherDownloadPrompt", version);
     }
 
     /**
@@ -3929,8 +4010,9 @@ public final class LauncherFrame extends JFrame {
             JFileChooser chooser = new JFileChooser();
             chooser.setDialogTitle(I18n.getTextAt(BUNDLE, "LauncherFrame.chooseJavaHome"));
             chooser.setFileSelectionMode(JFileChooser.FILES_AND_DIRECTORIES);
+            startAtCanonicalHome(chooser, null);
             if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
-                selection.accept(chooser.getSelectedFile().toPath());
+                selection.accept(chosenPath(chooser));
             }
         });
         DialogFooter footer = new DialogFooter(guiScale).primary(use).cancel(cancel);
@@ -3959,10 +4041,13 @@ public final class LauncherFrame extends JFrame {
         // is on screen (or could not say so), then gets out of its way.
         LaunchObserver observer = () -> SwingUtilities.invokeLater(() -> applicationReady(launch));
         curtain.closeForLaunch(displayProduct(capturedProduct));
-        SwingWorker<Integer, Void> launchWorker = new SwingWorker<>() {
+        SwingWorker<GameExit, Void> launchWorker = new SwingWorker<>() {
             @Override
-            protected Integer doInBackground() throws Exception {
-                return services.launch(capturedRecord, capturedProduct, observer);
+            protected GameExit doInBackground() throws Exception {
+                String launchTag = GameCrash.newLaunchTag();
+                int code = services.launch(capturedRecord, capturedProduct, observer, launchTag);
+                return new GameExit(code, code == 0 ? null
+                        : services.gameCrash(capturedRecord, code, launchTag));
             }
 
             @Override
@@ -3970,7 +4055,7 @@ public final class LauncherFrame extends JFrame {
                 if (!gate.isBusy()) setActionsEnabled(true);
                 settledLaunch = Math.max(settledLaunch, launch);
                 boolean current = launch == launchGeneration;
-                Integer exit = null;
+                GameExit exit = null;
                 Throwable problem = null;
                 try {
                     exit = get();
@@ -3981,7 +4066,7 @@ public final class LauncherFrame extends JFrame {
                     problem = error;
                 }
                 if (!isDisplayable()) return;
-                if (problem == null && exit != null && exit == 0) {
+                if (problem == null && exit != null && exit.code() == 0) {
                     reloadAfterSuccessfulGameExit(capturedProduct);
                     // A minimised window opens from the line when the player brings it back.
                     if (current && (getExtendedState() & JFrame.ICONIFIED) == 0) curtain.reveal();
@@ -3999,8 +4084,13 @@ public final class LauncherFrame extends JFrame {
                 if (problem != null) {
                     showError(LocalizedText.of(BUNDLE, "LauncherFrame.launchingFailed",
                                     displayProduct(capturedProduct)), problem);
+                } else if (exit != null && exit.crash() != null) {
+                    showGameCrash(capturedRecord, capturedProduct, exit.crash());
+                    status.setText(I18n.getFormattedTextAt(BUNDLE,
+                            "LauncherFrame.gameCrashedDetailsShown", displayProduct(capturedProduct)));
+                    return;
                 } else {
-                    int code = exit == null ? -1 : exit;
+                    int code = exit == null ? -1 : exit.code();
                     showError(LocalizedText.of(BUNDLE, "LauncherFrame.gameExitedWithCode",
                                     String.valueOf(code)),
                             new IOException("The selected program returned nonzero "
@@ -5284,7 +5374,7 @@ public final class LauncherFrame extends JFrame {
             throws IOException {
         Path parent = services.normalInstallDestination(repository, channel).getParent();
         if (parent == null) throw new IOException("no install folder could be suggested");
-        return NormalInstallService.availableFolder(parent,
+        return services.availableInstallFolder(parent,
                 NormalInstallService.defaultFolderName(repository, channel));
     }
 
@@ -5605,6 +5695,95 @@ public final class LauncherFrame extends JFrame {
         }
     }
 
+    /** How a launch ended: the exit code, and the crash behind it if Java crashed in the game. */
+    private record GameExit(int code, GameCrash crash) {}
+
+    /**
+     * Shows that Java crashed inside {@code product}. Its report link opens that game's bug form,
+     * since the crash is the game's to fix, not the launcher's. The details show the real crash
+     * log and logs folder paths, so the player can find the files to attach; copying them and the
+     * diagnostics record are sanitized as usual.
+     */
+    private void showGameCrash(InstallationRecord record, String product, GameCrash crash) {
+        String game = displayProduct(product);
+        LocalizedText title = LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashed", game);
+        LocalizedText details = gameCrashDetails(game, crash);
+        String shown = details.text();
+        String loggingStatus = I18n.getTextAt(BUNDLE, "LauncherFrame.savingLocalDiagnostics");
+        OfficialRepository repository = OfficialRepository.forProduct(product);
+        LauncherErrorDialog dialog;
+        if (repository == null) {
+            dialog = LauncherErrorDialog.show(this, title.text(), shown, loggingStatus, guiScale,
+                    () -> copySanitized(shown), this::showOperationLogs, this::showBugReport);
+        } else {
+            String summary = gameCrashSummary(game, crash);
+            dialog = LauncherErrorDialog.show(this, title.text(), shown, loggingStatus, guiScale,
+                    () -> copySanitized(shown), this::showOperationLogs,
+                    () -> openWebsite(BugReport.gameIssueForm(repository.slug(),
+                                    knownInstallationVersion(record), services.bugReportEnvironment(),
+                                    summary),
+                            I18n.getFormattedTextAt(BUNDLE, "LauncherFrame.theGameBugReportForm", game)),
+                    I18n.getFormattedTextAt(BUNDLE, "LauncherFrame.gameCrashReportDescription", game));
+        }
+        recordErrorAsync(title.english(), new IOException(details.english()),
+                dialog::updateLoggingStatus);
+    }
+
+    static LocalizedText gameCrashDetails(String game, GameCrash crash) {
+        LocalizedText gap = LocalizedText.literal("\n\n");
+        LocalizedText line = LocalizedText.literal("\n");
+        List<LocalizedText> parts = new ArrayList<>(List.of(
+                LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashCause", game),
+                LocalizedText.literal(" "),
+                LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashNotLauncher"), gap,
+                gameCrashExitCode(crash), gap,
+                crash.crashLog() == null ? LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashNoLog")
+                        : LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashLog",
+                                crash.crashLog().toString())));
+        for (Path folder : crash.logsFolders()) {
+            parts.add(line);
+            parts.add(LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashLogsFolder", folder.toString()));
+        }
+        boolean log = crash.crashLog() != null;
+        boolean logs = !crash.logsFolders().isEmpty();
+        parts.add(gap);
+        parts.add(LocalizedText.of(BUNDLE, log && logs ? "LauncherFrame.gameCrashReportLogAndLogs"
+                : log ? "LauncherFrame.gameCrashReportLog"
+                : logs ? "LauncherFrame.gameCrashReportLogs"
+                : "LauncherFrame.gameCrashReport", game));
+        return LocalizedText.concat(parts.toArray(LocalizedText[]::new));
+    }
+
+    /** The crash in English for the game's bug form, naming the crash log but no folder paths. */
+    static String gameCrashSummary(String game, GameCrash crash) {
+        LocalizedText line = LocalizedText.literal("\n");
+        LocalizedText log = crash.crashLog() == null
+                ? LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashNoLog")
+                : LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashLog",
+                        String.valueOf(crash.crashLog().getFileName()));
+        return LocalizedText.concat(LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashCause", game),
+                line, gameCrashExitCode(crash), line, log).english();
+    }
+
+    private static LocalizedText gameCrashExitCode(GameCrash crash) {
+        GameCrash.Meaning meaning = crash.meaning();
+        if (meaning == null) {
+            return LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashExitCode", crash.exitCodeText());
+        }
+        String key = switch (meaning) {
+            case ACCESS_VIOLATION -> "LauncherFrame.crashStatusAccessViolation";
+            case WINDOW_CALLBACK -> "LauncherFrame.crashStatusWindowCallback";
+            case STACK_OVERFLOW -> "LauncherFrame.crashStatusStackOverflow";
+            case SECURITY_CHECK -> "LauncherFrame.crashStatusSecurityCheck";
+            case HEAP_CORRUPTION -> "LauncherFrame.crashStatusHeapCorruption";
+            case ILLEGAL_INSTRUCTION -> "LauncherFrame.crashStatusIllegalInstruction";
+            case OUT_OF_MEMORY -> "LauncherFrame.crashStatusOutOfMemory";
+            case OTHER -> "LauncherFrame.crashStatusOther";
+        };
+        return LocalizedText.of(BUNDLE, "LauncherFrame.gameCrashExitStatus", crash.exitCodeText(),
+                LocalizedText.of(BUNDLE, key));
+    }
+
     private void recordErrorAsync(String title, Throwable error, Consumer<String> result) {
         new SwingWorker<String, Void>() {
             @Override
@@ -5822,13 +6001,36 @@ public final class LauncherFrame extends JFrame {
         chooser.setDialogTitle(title);
         chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
         chooser.setAcceptAllFileFilterUsed(false);
-        Path current = preferredDirectory;
+        Path current = preferredDirectory == null ? null : canonicalHomePath(preferredDirectory);
         while (current != null && (!Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)
                 || Files.isSymbolicLink(current))) {
             current = current.getParent();
         }
-        if (current != null) chooser.setCurrentDirectory(current.toFile());
+        startAtCanonicalHome(chooser, current);
         return chooser;
+    }
+
+    /**
+     * Swing choosers start at, and return paths under, the lexical {@code user.home}. Where the
+     * home folder sits behind a system link (Fedora Atomic's /home -> var/home), those paths
+     * would fail the strict no-link checks, so choosers use the resolved home instead.
+     */
+    private static void startAtCanonicalHome(JFileChooser chooser, Path preferred) {
+        Path start = preferred;
+        if (start == null) {
+            String home = System.getProperty("user.home");
+            if (home == null || home.isBlank()) return;
+            start = canonicalHomePath(Path.of(home));
+        }
+        chooser.setCurrentDirectory(start.toFile());
+    }
+
+    private static Path canonicalHomePath(Path path) {
+        return StrictPathSafety.underCanonicalHome(path, System.getProperty("user.home"));
+    }
+
+    private static Path chosenPath(JFileChooser chooser) {
+        return canonicalHomePath(chooser.getSelectedFile().toPath());
     }
 
     /**
@@ -5941,13 +6143,18 @@ public final class LauncherFrame extends JFrame {
 
     private static final class SwingNormalInstallLocationPrompts
             implements NormalInstallLocationPrompts {
+        private final LauncherServices services;
+
+        SwingNormalInstallLocationPrompts(LauncherServices services) {
+            this.services = services;
+        }
+
         @Override
         public Path choose(Component parent, Path suggestedParent, String folderName)
                 throws IOException {
             JFileChooser chooser = installParentChooser(suggestedParent);
             if (chooser.showOpenDialog(parent) != JFileChooser.APPROVE_OPTION) return null;
-            return NormalInstallService.availableFolder(
-                    chooser.getSelectedFile().toPath(), folderName);
+            return services.availableInstallFolder(chosenPath(chooser), folderName);
         }
     }
 
@@ -5962,7 +6169,7 @@ public final class LauncherFrame extends JFrame {
             JFileChooser chooser = folders(I18n.getTextAt(BUNDLE, "LauncherFrame.chooseExtractedFolder"),
                     preferredDirectory);
             return chooser.showOpenDialog(parent) == JFileChooser.APPROVE_OPTION
-                    ? chooser.getSelectedFile().toPath() : null;
+                    ? chosenPath(chooser) : null;
         }
     }
 

@@ -48,6 +48,7 @@ import org.megamek.launcher.internationalization.I18n;
 import org.megamek.launcher.internationalization.LocalizedIOException;
 import org.megamek.launcher.internationalization.LocalizedText;
 import org.megamek.launcher.launch.ApplicationLauncher;
+import org.megamek.launcher.launch.GameCrash;
 import org.megamek.launcher.launch.JavaRuntime;
 import org.megamek.launcher.launch.LaunchObserver;
 import org.megamek.launcher.launch.LaunchOptions;
@@ -276,6 +277,15 @@ public class LauncherServices {
         return normalInstalls.defaultDestination(repository, channel, rememberedInstallParent());
     }
 
+    /**
+     * {@code parent/base}, or its first numbered sibling not on disk, not owned by a registered
+     * copy whose folder went missing and not around the launcher's own folder. Refuses a parent
+     * inside a registered copy or the launcher's own folder.
+     */
+    public Path availableInstallFolder(Path parent, String base) throws IOException {
+        return normalInstalls.availableDestination(parent, base);
+    }
+
     private Path rememberedInstallParent() {
         try {
             String parent = settings.read().installParent();
@@ -387,6 +397,20 @@ public class LauncherServices {
         settings.writeShowExperimental(showExperimental);
     }
 
+    /** Whether this launcher also updates to its own Experimental builds; unreadable settings keep Core. */
+    boolean experimentalLauncherUpdates() {
+        try {
+            return settings.read().experimentalLauncherUpdates();
+        } catch (IOException | RuntimeException error) {
+            return false;
+        }
+    }
+
+    void saveExperimentalLauncherUpdates(boolean experimental) throws IOException {
+        ensureRegistryParent();
+        settings.writeExperimentalLauncherUpdates(experimental);
+    }
+
     /** Whether the launcher plays its intro; unreadable settings keep it on. */
     boolean playIntro() {
         try {
@@ -429,14 +453,21 @@ public class LauncherServices {
         if (current.defaultJavaExecutable() == null) {
             Path java = javaRuntime.currentExecutable();
             int feature = javaRuntime.validate(java, java.getParent());
-            return new SettingsView(java, feature, false);
+            return new SettingsView(java, feature, false, null);
         }
-        Path java = javaRuntime.resolve(current.defaultJavaExecutable());
-        int feature = javaRuntime.validate(java, java.getParent());
-        if (feature != current.defaultJavaFeature()) {
-            throw new IOException("configured Game Java version changed; choose it again");
+        // A saved Java that was removed or replaced must not block Settings, which is where
+        // another one is chosen; launches still refuse it until then.
+        try {
+            Path java = javaRuntime.resolve(current.defaultJavaExecutable());
+            int feature = javaRuntime.validate(java, java.getParent());
+            if (feature != current.defaultJavaFeature()) {
+                throw new IOException("configured Game Java version changed; choose it again");
+            }
+            return new SettingsView(java, feature, true, null);
+        } catch (IOException problem) {
+            return new SettingsView(Path.of(current.defaultJavaExecutable()),
+                    current.defaultJavaFeature(), true, problem);
         }
-        return new SettingsView(java, feature, true);
     }
 
     public void selectDefaultJava(Path selected)
@@ -808,10 +839,36 @@ public class LauncherServices {
     /** Runs {@code product} until it exits, telling {@code observer} once it is on screen. */
     public int launch(InstallationRecord record, String product, LaunchObserver observer)
             throws IOException, InterruptedException {
+        return launch(record, product, observer, null);
+    }
+
+    /**
+     * Runs {@code product} until it exits, telling {@code observer} once it is on screen.
+     *
+     * @param launchTag a tag from {@link GameCrash#newLaunchTag} that gives the launch its own
+     *                  crash log file for {@link #gameCrash} to check, or {@code null} for none
+     */
+    public int launch(InstallationRecord record, String product, LaunchObserver observer,
+                      String launchTag)
+            throws IOException, InterruptedException {
         InstallationRecord current = requireCurrentLaunchRecord(record);
         JavaRuntime.CurrentJava java = configuredGameJava(current);
         return applicationLauncher.launch(current, product, java,
-                launchOptions.read().effective(current.id()), observer);
+                launchOptions.read().effective(current.id()), observer, launchTag);
+    }
+
+    /**
+     * The crash that ended a launch, or {@code null} for an ordinary exit or error. Only checks
+     * for the launch's crash log and the game's logs folders, so it never fails the launch.
+     *
+     * @param launchTag the tag the launch was given, or {@code null} if none
+     */
+    public GameCrash gameCrash(InstallationRecord record, int exitCode, String launchTag) {
+        try {
+            return GameCrash.detect(Path.of(record.canonicalRoot()), launchTag, exitCode);
+        } catch (RuntimeException unreadable) {
+            return null;
+        }
     }
 
     public LaunchOptionsStore.Document launchOptions() throws IOException {
@@ -1499,8 +1556,9 @@ public class LauncherServices {
         }
     }
 
+    /** {@code defaultJavaProblem} is why the saved Game Java can't be used, or null when it can. */
     public record SettingsView(Path defaultJava, Integer defaultJavaFeature,
-                               boolean persisted) {
+                               boolean persisted, IOException defaultJavaProblem) {
     }
 
     public record LauncherUpdateCheck(LauncherSelfUpdate.Candidate candidate, String message, boolean pending) {}

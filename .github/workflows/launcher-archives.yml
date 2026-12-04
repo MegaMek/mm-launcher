@@ -11,6 +11,28 @@ on:
         required: false
         type: string
         default: ""
+      windows_signing:
+        description: "Sign the Windows MSI with Azure Artifact Signing (official releases only)"
+        type: boolean
+        default: false
+      azure_client_id:
+        type: string
+        default: ""
+      azure_tenant_id:
+        type: string
+        default: ""
+      azure_signing_endpoint:
+        type: string
+        default: ""
+      azure_signing_account:
+        type: string
+        default: ""
+      azure_signing_profile:
+        type: string
+        default: ""
+      windows_publisher:
+        type: string
+        default: ""
       apple_signing:
         description: "Enable Apple signing only for an official release candidate"
         type: boolean
@@ -42,11 +64,12 @@ on:
   push:
     branches:
       - main
+      - "releases/**"
     paths:
       - ".github/workflows/launcher-archives.yml"
       - ".github/workflows/launcher-release.yml"
       - ".github/workflows/launcher-gui-smoke.yml"
-      - ".github/workflows/launcher-test-signing.yml"
+      - ".github/workflows/launcher-windows-signing-rehearsal.yml"
       - ".github/workflows/launcher-apple-rehearsal.yml"
       - ".github/workflows/launcher-apple-notary-status.yml"
       - "build.gradle.kts"
@@ -55,12 +78,13 @@ on:
       - "gradlew.bat"
       - "src/**"
       - "scripts/**"
+      - "flatpak/**"
   pull_request:
     paths:
       - ".github/workflows/launcher-archives.yml"
       - ".github/workflows/launcher-release.yml"
       - ".github/workflows/launcher-gui-smoke.yml"
-      - ".github/workflows/launcher-test-signing.yml"
+      - ".github/workflows/launcher-windows-signing-rehearsal.yml"
       - ".github/workflows/launcher-apple-rehearsal.yml"
       - ".github/workflows/launcher-apple-notary-status.yml"
       - "build.gradle.kts"
@@ -69,6 +93,7 @@ on:
       - "gradlew.bat"
       - "src/**"
       - "scripts/**"
+      - "flatpak/**"
 
 permissions:
   contents: read
@@ -118,6 +143,11 @@ jobs:
             os: macos-15
             extensions: pkg
     runs-on: ${{ matrix.os }}
+    # Only a signing Windows build enters the environment Azure trusts for OIDC sign-in.
+    environment: ${{ matrix.id == 'windows-x64' && inputs.windows_signing && 'windows-signing' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 45
     env:
       SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
@@ -129,10 +159,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          # Hosted runners preinstall older Temurin builds; always fetch the newest 21.
+          check-latest: true
       - uses: gradle/actions/setup-gradle@v4
 
-      - uses: actions/setup-dotnet@v4
+      - name: Install the .NET 8 runtime for WiX 7
         if: runner.os == 'Windows'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "8.0.x"
 
@@ -149,10 +182,38 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y rpm fakeroot
 
+      - name: Sign in to Azure for release signing (OIDC, no stored secret)
+        if: runner.os == 'Windows' && inputs.windows_signing
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ inputs.azure_client_id }}
+          tenant-id: ${{ inputs.azure_tenant_id }}
+          allow-no-subscriptions: true
+
+      - name: Install the .NET 10 runtime for the Artifact Signing client
+        if: runner.os == 'Windows' && inputs.windows_signing
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install verified Windows signing tools
+        if: runner.os == 'Windows' && inputs.windows_signing
+        shell: pwsh
+        # Pinned nuget.org packages, SHA-256 checked by the script before extraction.
+        run: ./scripts/install_windows_signing.ps1
+
       - name: Build Windows installer (never install)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .\gradlew.bat "-PbuildIdentifier=$env:SOURCE_COMMIT" buildWindowsInstaller
+        env:
+          WINDOWS_SIGNING_ENABLED: ${{ inputs.windows_signing }}
+          AZURE_SIGNING_ENDPOINT: ${{ inputs.azure_signing_endpoint }}
+          AZURE_SIGNING_ACCOUNT: ${{ inputs.azure_signing_account }}
+          AZURE_SIGNING_PROFILE: ${{ inputs.azure_signing_profile }}
+        run: |
+          $signing = @()
+          if ($env:WINDOWS_SIGNING_ENABLED -eq 'true') { $signing = @('-PwindowsSigning=azure') }
+          .\gradlew.bat "-PbuildIdentifier=$env:SOURCE_COMMIT" @signing buildWindowsInstaller
 
       - name: Build Linux installers and portable archive (never install)
         if: runner.os == 'Linux'
@@ -302,6 +363,29 @@ jobs:
               if ($sequence['RemoveExistingProducts'] -ne $sequence['InstallInitialize'] + 1) {
                 throw 'MSI must remove the previous launcher inside the install transaction.'
               }
+              # Updates and uninstalls must never delete the launcher folder recursively, and must
+              # defuse that removal in launchers up to 0.14.43 before uninstalling them.
+              # WiX 3 named the table WixRemoveFolderEx; WiX 4 and later name it Wix4RemoveFolderEx.
+              $tables = @(MsiValues "SELECT ``Name`` FROM ``_Tables`` WHERE ``Name``='WixRemoveFolderEx' OR ``Name``='Wix4RemoveFolderEx'")
+              if ($tables.Count -ne 0) {
+                throw 'MSI must not remove the launcher folder recursively.'
+              }
+              $view = $database.OpenView("SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='DisableOldRecursiveRemoval'")
+              [void]$view.Execute()
+              $record = $view.Fetch()
+              $disable = if ($record) { $record.IntegerData(1) } else { $null }
+              [void]$view.Close()
+              if ($null -eq $disable -or $disable -ge $sequence['RemoveExistingProducts']) {
+                throw 'MSI must disable the previous launcher''s recursive folder removal before removing it.'
+              }
+              $view = $database.OpenView("SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='DisableOldRecursiveRemoval'")
+              [void]$view.Execute()
+              $record = $view.Fetch()
+              $disableType = if ($record) { $record.IntegerData(1) } else { $null }
+              [void]$view.Close()
+              if ($null -eq $disableType -or ($disableType -band 0x40) -ne 0) {
+                throw 'MSI must stop before removing the previous launcher if disabling its recursive folder removal fails.'
+              }
               # The packaged JVM must include java.exe for games started by the launcher.
               if (@($executables | Where-Object { $_ -match '(^|\|)java\.exe$' }).Count -lt 1) {
                 throw 'MSI runtime is missing java.exe.'
@@ -439,6 +523,28 @@ jobs:
             }
           }
 
+      - name: Verify the Windows publisher signatures before upload
+        if: runner.os == 'Windows' && inputs.windows_signing
+        shell: pwsh
+        env:
+          WINDOWS_PUBLISHER: ${{ inputs.windows_publisher }}
+        run: |
+          $setup = @(Get-ChildItem build/distributions -File -Filter 'MegaMek-Launcher-*-windows-x64.exe')
+          if ($setup.Count -ne 1) { throw 'Expected exactly one Windows setup .exe.' }
+          $version = [regex]::Match($setup[0].Name, '^MegaMek-Launcher-([0-9]+\.[0-9]+\.[0-9]+)-').Groups[1].Value
+          ./scripts/verify_launcher_windows_signature.ps1 -Version $version -Commit $env:SOURCE_COMMIT `
+            -Publisher $env:WINDOWS_PUBLISHER -Verification build/windows-verification/windows-x64.json
+
+      - name: Retain the Windows signing verification record
+        if: runner.os == 'Windows' && inputs.windows_signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-windows-verification-${{ matrix.id }}
+          path: build/windows-verification/windows-x64.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
       - name: Upload native installers and SHA-256 files only
         uses: actions/upload-artifact@v4
         with:
@@ -498,6 +604,67 @@ jobs:
         with:
           name: launcher-apple-verification-${{ matrix.id }}
           path: build/apple-verification/${{ matrix.id }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  flatpak:
+    needs: release-tooling
+    if: needs.release-tooling.outputs.build_installers == 'true'
+    name: Flatpak bundle - linux-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The Flatpak is a release asset, so it must succeed whenever an exact release candidate is
+    # built. In ordinary CI a Flatpak or Flathub failure is visible here without failing the run.
+    continue-on-error: ${{ !inputs.source_commit }}
+    env:
+      SOURCE_COMMIT: ${{ inputs.source_commit || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit || github.sha }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          check-latest: true
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Flatpak build tools and the Freedesktop runtime
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          # Install the runtime version the manifest names, so the two cannot drift apart.
+          version=$(sed -n "s/^runtime-version: *'\{0,1\}\([^']*\)'\{0,1\} *$/\1/p" flatpak/org.megamek.launcher.yml)
+          test -n "$version" || { echo "flatpak/org.megamek.launcher.yml has no runtime-version" >&2; exit 1; }
+          flatpak install --user --noninteractive flathub "org.freedesktop.Platform//${version}" "org.freedesktop.Sdk//${version}"
+
+      - name: Build Flatpak bundle (never install)
+        shell: bash
+        run: ./gradlew "-PbuildIdentifier=${SOURCE_COMMIT}" buildFlatpakBundle
+
+      - name: Verify the Flatpak checksum, its launch lock and startup without installing
+        shell: bash
+        run: |
+          (cd build/distributions && sha256sum --check --strict MegaMek-Launcher-*-linux-x64.flatpak.sha256)
+          # --runtime checks the runtime players get; the default is the larger SDK.
+          flatpak build --runtime build/packaging/flatpak/work/app mm-launcher --startup-check |
+            grep '^MM-LAUNCHER-STARTUP-OK '
+          # Every game launch in Flatpak runs through flock, and is refused without it. Fail here
+          # if a runtime update drops or breaks it.
+          flatpak build --runtime build/packaging/flatpak/work/app sh -c \
+            'lock=$(mktemp) && /usr/bin/flock --exclusive --no-fork "$lock" echo flock-ok' |
+            grep '^flock-ok$'
+
+      - name: Upload Flatpak bundle and SHA-256 file
+        uses: actions/upload-artifact@v4
+        with:
+          name: MegaMek-Launcher-linux-x64-flatpak-installers
+          path: |
+            build/distributions/MegaMek-Launcher-*-linux-x64.flatpak
+            build/distributions/MegaMek-Launcher-*-linux-x64.flatpak.sha256
           if-no-files-found: error
           overwrite: true
           retention-days: 14

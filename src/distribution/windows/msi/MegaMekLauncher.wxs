@@ -37,8 +37,7 @@
      paths. LauncherUpgradeCode (windowsInstallerUpgradeCode) MUST NEVER CHANGE:
      it ties every release to the same installed product so silent
      self-updates replace it in place. -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="MegaMek Launcher" Manufacturer="MegaMek" Version="$(LauncherVersion)"
            UpgradeCode="$(LauncherUpgradeCode)" ProductCode="$(LauncherProductCode)"
            Scope="perUser" Language="1033" InstallerVersion="200" Compressed="yes">
@@ -58,6 +57,33 @@
     </Upgrade>
     <InstallExecuteSequence>
       <RemoveExistingProducts After="InstallInitialize"/>
+    </InstallExecuteSequence>
+
+    <!-- jpackage MSIs up to launcher 0.14.43 delete INSTALLDIR recursively when
+         uninstalled, which upgrading them does, and players may keep games in
+         that folder. Their cached uninstall's AppSearch reads the folder from
+         the RM_RF* registry values it wrote under HKCU; without them its
+         WixRemoveFoldersEx action (marked to continue on error) finds nothing
+         to delete. Immediate, so the values are gone before
+         RemoveExistingProducts starts that uninstall. Native WixQuietExec, not a
+         DTF action: DTF must unpack into TEMP, which the execute sequence's
+         custom action server cannot write in per-user installs. Fails closed:
+         PowerShell exits nonzero when it cannot start, list the launcher key,
+         delete or read back a value, or any RM_RF* value remains, and
+         Return="check" then ends setup before anything is uninstalled. Only a
+         missing launcher key counts as nothing to remove: Test-Path on the key
+         itself reports an unreadable key as present, whereas a wildcard path
+         would silently match nothing. MSI formatting reserves [ ] and { }, and
+         the command must fit the 255-character CustomAction target. -->
+    <SetProperty Id="WixQuietExecCmdLine" Action="SetDisableOldRecursiveRemovalCommand"
+                 Before="DisableOldRecursiveRemoval"
+                 Sequence="execute" Condition="NOT REMOVE"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;$p='HKCU:\Software\MegaMek\MegaMek Launcher';$t=Test-Path $p;$null=$t -and (rp $p\* RM_RF* -EA Stop);exit ($t -and ((gci $p -EA Stop).Property -like 'RM_RF*'))&quot;"/>
+    <CustomAction Id="DisableOldRecursiveRemoval" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="immediate" Return="check"/>
+    <InstallExecuteSequence>
+      <Custom Action="DisableOldRecursiveRemoval" Before="RemoveExistingProducts"
+              Condition="NOT REMOVE"/>
     </InstallExecuteSequence>
 
     <Icon Id="LauncherIcon" SourceFile="$(LauncherIcon)"/>
@@ -123,21 +149,20 @@
   </Fragment>
 
   <Fragment>
-    <!-- Like the jpackage MSI, uninstall removes everything under INSTALLDIR,
-         including files the runtime created there after installation. The
-         path is persisted at install time because RemoveFolderEx resolves it
-         from a property during uninstall. Upgrades also use it to stay in the
-         chosen folder (ui.wxs). -->
+    <!-- Uninstall removes only the files Windows Installer installed, never
+         INSTALLDIR recursively: players may keep games in the launcher's
+         folder. The folder is recorded so upgrades, including the silent
+         self-update, stay in the chosen folder (ui.wxs). The WiX 3 MSI used
+         the same value. -->
     <Property Id="LAUNCHER_PREVIOUS_INSTALLDIR">
       <RegistrySearch Id="PreviousInstallDir" Root="HKCU"
                       Key="Software\MegaMek\MegaMek Launcher\Installer"
                       Name="InstallDir" Type="raw"/>
     </Property>
     <ComponentGroup Id="LauncherInstallerState">
-      <Component Id="InstallDirCleanup" Directory="INSTALLDIR">
+      <Component Id="InstallDirRecord" Directory="INSTALLDIR">
         <RegistryValue Root="HKCU" Key="Software\MegaMek\MegaMek Launcher\Installer"
                        Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes"/>
-        <util:RemoveFolderEx On="uninstall" Property="LAUNCHER_PREVIOUS_INSTALLDIR"/>
       </Component>
     </ComponentGroup>
   </Fragment>

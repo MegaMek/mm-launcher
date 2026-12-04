@@ -14,13 +14,15 @@ The Linux job also builds and runs `verifyPortableArchive` on
 `MegaMek-Launcher-<version>-linux-x64-portable.tar.gz`, the Java-bundled host-native archive
 for distributions the `.deb`/`.rpm` packages and self-update do not serve. It is a release
 asset alongside the installers but is never self-updated: released portable copies only
-offer to open the newer release's page.
+offer to open the newer release's page. A separate job builds
+`MegaMek-Launcher-<version>-linux-x64.flatpak` from that archive; it is also a release asset that only
+offers to open the newer release's page.
 Each has an exact-name `.sha256` counterpart. The Windows setup `.exe` is a WiX 7
 Burn bundle (sources and theme in `src/distribution/windows/bundle`) that chains an
 intermediate MSI. The MSI packages a jpackage `app-image` (launcher EXE plus
 full-module runtime) with WiX 7 sources in `src/distribution/windows/msi`. CI reads
 the setup's version resource, extracts the chained MSI with `wix burn extract` and
-inspects its tables read-only. Launchers up to 0.14.32 only self-update from a release's
+inspects its tables read-only. Launchers before the WiX 7 setup `.exe` (up to 0.14.44) only self-update from a release's
 `windows-x64.msi`, so the Windows job also publishes that exact chained MSI under that
 name; CI checks it is byte-identical to the MSI inside the setup. Installed directly, it
 upgrades their jpackage MSI in place (same upgrade UUID, folder and shortcuts) and their
@@ -32,8 +34,7 @@ These images retain `bin/java` for games, `lib/modules`, and upstream
 `legal/` notices. CI only inspects installer contents and checksums;
 the native-installer workflow never installs them or publishes a release. A separate manual
 release workflow reuses that complete build/test workflow before publication. Windows signing
-was prepared for the former single-MSI asset; signing the setup `.exe` (MSI, Burn engine and
-bundle passes) is not implemented yet, so enabling it fails at planning. Apple signing/notarization
+(Azure Artifact Signing) is disabled by default. Apple signing/notarization
 is prepared but disabled by default;
 account setup and live verification remain pending. Linux signing remains outside this integration.
 
@@ -70,8 +71,8 @@ Windows folder dialog, and passes the pick to the MSI as `LAUNCHER_INSTALL_FOLDE
 immediate WiX 7 DTF custom action (built by the `windowsInstallerFolderCheck` Gradle task
 from `src/distribution/windows/install-folder`) runs before anything changes and turns it
 into `INSTALLDIR`. The result is always a dedicated
-`MegaMek Launcher` folder inside the user's pick, because uninstall
-removes `INSTALLDIR` recursively; folders the user cannot write to without
+`MegaMek Launcher` folder inside the user's pick, because the installer owns
+`INSTALLDIR`; folders the user cannot write to without
 elevation are rejected, and so is any pick that overlaps the launcher's own state
 folders under `%LOCALAPPDATA%` (`MegaMek Launcher` or legacy `MegaMek`) or that already
 holds other files, unless it is the current or recorded install (or a launcher in the
@@ -100,6 +101,24 @@ The setup bundle seeds its own desktop checkbox from that same registry value,
 passes the result as `LAUNCHER_DESKTOP_SHORTCUT` and sets `LAUNCHER_DESKTOP_CHOSEN`
 so the MSI does not override the bundle's choice; silent `/passive` self-updates
 therefore keep a previous opt-out.
+Launchers up to 0.14.43 were jpackage MSIs whose WiX `RemoveFolderEx` row deleted
+`INSTALLDIR` recursively on uninstall, and an upgrade uninstalls the previous version, so
+they deleted everything a player had put in the launcher folder, games included. The WiX 7
+MSI has no `RemoveFolderEx`; Windows Installer removes only the files it installed. Because
+an upgrade runs the previous version's own cached uninstall, the immediate
+`DisableOldRecursiveRemoval` custom action first deletes the `RM_RF*` values under each
+`HKCU\Software\MegaMek\MegaMek Launcher\<version>` key; without them the old
+`WixRemoveFoldersEx` action, which continues on error, finds no folder to recurse into.
+It runs PowerShell through WiX's native `WixQuietExec`, because a DTF custom action
+cannot unpack itself in the execute sequence, which silent self-updates rely on. It fails
+closed: if PowerShell can't start, the launcher key can't be listed, a value can't be
+deleted or read back, or one remains, setup stops before anything is uninstalled. Only a
+missing launcher key counts as success; an unreadable one does not.
+The build (`src/distribution/windows/check-recursive-folder-removal.ps1`) and CI both check
+that the MSI has no `RemoveFolderEx` table and that the action runs before
+`RemoveExistingProducts` and is not marked to continue on error. The launcher itself refuses
+to install, import or locate a game inside, or around, its own program folder on every
+platform, and never suggests a folder inside a game folder or its own folder.
 An interactive upgrade may change that choice on Welcome. Removing the MSI
 removes only its owned shortcut and preference component, not unrelated desktop
 entries. The Start menu shortcut, in a **MegaMek** Start menu folder, is independent. The interactive completion
@@ -123,24 +142,30 @@ do not change Windows Explorer's `.msi` file association. The internal
 `mm-launcher` CLI name remains compatible.
 The macOS app bundle includes a MegaMek.png-derived ICNS in `Contents/Resources`.
 
-## Manual stable launcher releases
+## Manual launcher releases (Core and Experimental)
 
 `Publish launcher release` is a separate, manual-only entry point in
-[launcher-release.yml](../.github/workflows/launcher-release.yml). Dispatch it from official
-`MegaMek/mm-launcher` **main** with no version input. The workflow reads the version committed
+[launcher-release.yml](../.github/workflows/launcher-release.yml). Its required release type selects
+the channel and the branch it must be dispatched from in official `MegaMek/mm-launcher`:
+`experimental` (a GitHub prerelease, never latest) and `cut-core` (the first stable release of a line)
+run from **main**; `core` (a stable hotfix) runs from `releases/<major>.<minor>`. There is no version
+input. The workflow reads the version committed
 at dispatch and increments only its patch number on a run-specific
 `release-candidates/<version>/<run-id>` branch. For example, committed `0.14.5` produces
-a `0.14.6` candidate while `main` remains `0.14.5` throughout builds and publication.
+a `0.14.6` candidate while the dispatched branch remains `0.14.5` throughout builds and publication.
 Versions are canonical `major.minor.patch` within Windows Installer's numeric limits; a patch
 at 65535 fails rather than silently rolling into a different minor version.
-It must be unused (with or without a `v` tag prefix) and newer than every published stable
-launcher version. Existing tags and releases, including drafts left by failed runs, are not reused.
+It must be unused (with or without a `v` tag prefix). Both channels share one patch counter per
+`major.minor` line, so it must be newer than every published release in its line, and no newer line may
+be released yet. A release branch's committed version must belong to that branch's line, and `main`
+refuses Experimental releases while a cut's `releases/<line>` exists but `main` hasn't moved on.
+Existing tags and releases, including drafts left by failed runs, are not reused.
 The workflow serializes publication attempts without cancelling an in-flight attempt.
 
 Preparation first validates the candidate using read-only access. A dedicated GitHub App then
 creates a Git tree differing only in the version literal in `build.gradle.kts`, verifies the
-tree and single parent, and creates the candidate branch without touching `main`.
-At preparation, `main` must still match the dispatched
+tree and single parent, and creates the candidate branch without touching the dispatched branch.
+At preparation, that branch must still match the dispatched
 commit; an intervening change or stale queued dispatch fails instead of overwriting newer work.
 The version file's formatting and other content are preserved.
 
@@ -155,8 +180,8 @@ and never passed to installer/test jobs or publication. Apple signing credential
 confined to official release preflight and enabled macOS setup, never Windows/Linux or ordinary PR build steps.
 Artifacts come from the current workflow run, not a previous build or independently selected
 latest artifact. A read-only release-assets job validates the complete native build outputs
-and optionally signs the Windows MSI. It also binds both enabled Apple notarization records
-to the Mac packages and their post-stapling checksums. It uploads the final twelve-file installer/archive/checksum set as
+and binds any enabled Windows signing record to the setup `.exe` and MSI. It also binds both enabled Apple notarization records
+to the Mac packages and their post-stapling checksums. It uploads the final sixteen-file installer/archive/Flatpak/checksum set as
 one immutable artifact. Publication and finalization both download that exact artifact ID,
 not the unsigned build outputs or a name selected from the newest run. Artifact IDs are captured
 as job outputs, so finalization-only reruns retain the original signed bytes even when the
@@ -237,21 +262,26 @@ platforms (Linux uses Xvfb). Failures stay visibly red with retained reports; th
 required branch checks.
 
 Before any release/tag write, [launcher_release.py](../scripts/launcher_release.py) requires exactly
-the seven expected installer/archive and checksum pairs, nonempty regular files, matching SHA-256 values, and
+the eight expected installer/archive/Flatpak and checksum pairs, nonempty regular files, matching SHA-256 values, and
 installers no larger than the updater's 300 MiB limit. It creates a new lightweight `v<version>` tag
-at the tested commit, uploads all fourteen files, and requires GitHub's uploaded state, immutable IDs,
+at the tested commit, uploads all sixteen files, and requires GitHub's uploaded state, immutable IDs,
 sizes, exact download URLs, and SHA-256 digests to match. A temporary GitHub draft is only an
 upload implementation detail: no human draft-review gate is added. After all checks, that same
-job publishes a normal stable release and verifies the latest-stable endpoint consumed by the
-native updater.
+job publishes the release. A Core release is a normal stable release whose latest-stable endpoint,
+consumed by the native updater, is verified; an Experimental release is a prerelease with
+`make_latest: false`, labelled as Experimental, that only opted-in launchers read from the release
+list. Release notes are generated from the previous release of the same channel.
 
 Only then does a separate finalization job obtain a fresh, repository-scoped App token.
 It re-verifies the candidate's exact parent, base blob and version-only tree; the public
-release's complete assets/checksums; the tested tag SHA; and the latest stable endpoint.
-If `main` still matches the captured base, it advances `main` to the tested candidate with
+release's complete assets/checksums; the tested tag SHA; and, for Core, the latest stable endpoint.
+If the dispatched branch still matches the captured base, it advances that branch to the tested candidate with
 `force: false`. An already-synchronized candidate is acknowledged without a write.
-A changed main or denied/ambiguous write fails explicitly as **version synchronization pending**;
-the workflow never overwrites parallel work.
+A changed branch or denied/ambiguous write fails explicitly as **version synchronization pending**;
+the workflow never overwrites parallel work. A `cut-core` finalization instead creates
+`releases/<line>` at the candidate, then moves `main` (still at the captured base) to the next minor
+line's `.0` version with a version-only commit whose parent is the candidate. A rerun acknowledges a
+branch already created at the candidate and a `main` already moved to the next line.
 
 While the release is a draft, GitHub can return an `untagged-...` download URL.
 Staging accepts either the final versioned URL or the temporary URL derived from
@@ -281,157 +311,157 @@ to publish and to upgrade an older Windows launcher installation.
 
 ### Optional Windows signing
 
-> **Pending rework for the setup `.exe`.** This section describes the flow built for the
-> former single-MSI Windows asset. The Windows asset is now a WiX Burn setup `.exe`, which
-> must be signed in passes (sign the MSI, rebuild the bundle, `wix burn detach`, sign the
-> engine, `wix burn reattach`, sign the bundle). Until that is implemented,
-> `scripts/launcher_release.py` rejects `LAUNCHER_SIGNING_ENABLED=true` (and the test-signing
-> plan) with an explicit error, and `verify_launcher_signature.ps1` still checks MSI identity.
+Windows signing uses [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/)
+(formerly Trusted Signing). The scope is the **Windows launcher setup `.exe` and MSI only**, not game archives, the
+portable Windows archive or Linux/macOS installers. Ordinary PR, main-push and manual native CI
+builds stay unsigned and never sign in to Azure. Only the official manually dispatched release
+workflow signs release assets; a separate manual rehearsal signs test-only builds.
 
-The production integration remains disabled until service configuration and live verification.
-The initial scope is the **Windows launcher MSI only**, not game archives, Linux/macOS installers
-or notarization. Ordinary PR, main-push and manual native CI builds remain unsigned and do not
-read SignPath secrets. Only the official manually dispatched release workflow can submit
-production signing; a separate manual onboarding workflow submits test-signing only.
+Leave `LAUNCHER_SIGNING_ENABLED` unset or exactly `false` until a release should be signed. The
+disabled path preserves all eight installer/archive/Flatpak and checksum pairs byte-for-byte and
+needs no Azure configuration. Any other nonempty value except exactly `true` is an error, not
+permission to fall back to unsigned publication.
 
-Leave `LAUNCHER_SIGNING_ENABLED` unset or exactly `false` until the account is approved and
-configured. The disabled path preserves all seven installer/archive and checksum pairs byte-for-byte and
-needs no SignPath account or token. Any other nonempty value except exactly `true` is an error,
-not permission to fall back to unsigned publication.
+#### What gets signed
 
-After approval, configure these repository Actions settings:
+The Windows job of the native installer workflow builds with `-PwindowsSigning=azure`, which signs
+while Gradle builds:
 
-| Setting | Kind | Value |
-| --- | --- | --- |
-| `LAUNCHER_SIGNING_ENABLED` | Variable | `true` only when explicitly activating production signing |
-| `SIGNPATH_ORGANIZATION_ID` | Variable | Organization UUID provided by SignPath |
-| `SIGNPATH_PROJECT_SLUG` | Variable | Approved launcher project slug |
-| `SIGNPATH_SIGNING_POLICY_SLUG` | Variable | Approved production signing policy slug |
-| `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Variable | Approved Windows MSI artifact configuration slug |
-| `SIGNPATH_CERTIFICATE_SHA256` | Variable | 64 hexadecimal digits: SHA-256 of the approved signing certificate's DER bytes, **not** its usual SHA-1 thumbprint or an MSI checksum |
-| `SIGNPATH_API_TOKEN` | Secret | Submitter token scoped to the approved project/policy, not an approver/admin token |
+1. The app image's `MegaMek Launcher.exe`. jpackage builds the app image separately
+   (`windowsAppImage`) so the launcher is signed before WiX packages it. The launcher is always
+   signed, whatever signature state jpackage left it in. Bundled runtime binaries keep their
+   vendor signature; any that have none are signed with ours, and the build log and verifier
+   report how many (none with the current Temurin runtime).
+2. The `LauncherInstallFolder.CA.dll` install-folder custom action embedded in the MSI.
+3. The MSI, after the build has checked its recursive-removal safeguards, so nothing changes it
+   afterwards. The transition `.msi` asset is a copy of this signed MSI.
+4. The setup `.exe`'s Burn engine: `wix burn detach` extracts it, it is signed, and
+   `wix burn reattach` puts it back. Burn runs a cached copy of that engine, so it needs its
+   own signature.
+5. The setup `.exe` itself, last.
 
-Slugs must contain 1-100 ASCII letters/digits, underscores, dots or hyphens and start with a
-letter/digit. Preparation validates all required values and captures public configuration before
-creating a candidate. The token is required only for enabled signing and is never exported in
-job outputs. Configuration changes during a run do not change its captured policy or certificate
-pin. Coordinate certificate rotation with the configured policy and pin before the next release;
-an unexpected certificate blocks publication.
+Every signature uses SHA-256 and the `http://timestamp.acs.microsoft.com` timestamp server.
+Artifact Signing certificates are valid for only three days, so the timestamp is what keeps a
+signature valid. `scripts/sign_launcher_windows.ps1` calls a pinned Windows SDK `signtool` with
+the pinned Artifact Signing client (`scripts/install_windows_signing.ps1` verifies both by
+SHA-256) and authenticates only through the Azure CLI session from OIDC. The client needs the
+.NET 10 runtime, which the workflows install with `actions/setup-dotnet`.
 
-The SignPath project must trust only this official release workflow and its GitHub-hosted builds.
-Review the origin rules with SignPath: the workflow is dispatched from main, but all installer
-checkouts use the separately verified version-only candidate, not the triggering `github.sha`.
-The submitted v4 Actions artifact is a ZIP containing exactly the original tested Windows MSI;
-configure that ZIP/MSI shape and permitted product/version metadata, not arbitrary executable
-signing. Configure trusted signing approvers and the required manual authorization according to
-the Foundation policy. This adds no separate GitHub draft-review stage or requirement for a
-different person to approve. Do not configure an unapproved/test certificate for public releases.
+Before upload, `scripts/verify_launcher_windows_signature.ps1` requires a `Valid`, timestamped
+signature on the setup `.exe`, its Burn engine (detached again from the final setup), the MSI,
+the custom action and the launcher executable. Each must be signed by the configured publisher common name and
+chain to a `Microsoft ID Verified CS *` issuer under
+`Microsoft Identity Verification Root Certificate Authority 2020`. Artifact Signing rotates its
+certificates daily across more than one intermediate, so these files may have different
+issuing CAs. Every other app-image binary must be validly signed. The verifier writes each
+file's signer and chain to the job summary, and a bounded schema 2 record binding the
+publisher, the setup's issuer, version, source commit and the final size and SHA-256 digest of
+the setup `.exe` and the MSI. Gradle writes both checksums after signing. The release job runs on Linux and never re-signs: it only binds that
+record to the staged bytes (`scripts/launcher_signing.py verify-windows`). The publisher,
+provenance recorder and finalizer validate the same binding. Signed release notes name the
+publisher and Azure Artifact Signing; disabled release notes keep saying the installer is unsigned.
 
-After all native tests pass, the signing action submits that immutable unsigned artifact ID,
-waits up to one hour for completion, and downloads the result. A Windows runner requires a
-trusted `Valid` Authenticode signature, a timestamp, and the captured certificate SHA-256.
-Both original and signed MSI databases are opened **read-only** and must retain
-`MegaMek Launcher`, the exact candidate ProductVersion, and the permanent upgrade UUID.
-The returned directory must contain exactly one correctly named MSI within 300 MiB.
-No MSI is installed or executed.
+A missing signature or timestamp, a wrong publisher or root, a stale checksum or a record
+mismatch stops publication. There is no unsigned fallback and no nonblocking signing step.
+Published assets and tags are never overwritten.
 
-A bounded verification record binds the original digest, final signed digest/size, source
-candidate and certificate. The final Windows checksum is regenerated **after signing**;
-Linux/macOS pairs remain unchanged. Publisher, provenance recorder and finalizer all validate
-the signed-byte binding and use the same immutable final artifacts. Signed release notes
-identify only the Windows MSI as signed and give SignPath/Foundation credit; disabled release
-notes continue to say installers are unsigned.
+#### Azure setup
 
-Missing configuration, rejected/pending/timed-out signing, invalid trust/timestamp, a wrong
-certificate, changed MSI identity, malformed output, stale checksums or mismatched verification
-stop publication. There is no unsigned fallback and no nonblocking signing step.
-A failed signing run leaves the candidate as evidence; inspect the service request before
-rerunning to avoid duplicating an approval request. Published assets/tags are never overwritten.
-This code does not install the SignPath GitHub App, create/configure service accounts, set secrets,
-enable signing or publish a release. Those remain explicit owner actions after the response.
+These are one-time owner actions in the Azure portal; this repository does not perform them.
 
-#### SignPath test-signing onboarding
+1. In the Azure subscription, register the `Microsoft.CodeSigning` resource provider, then create
+   an **Artifact Signing account** in a supported region. Its endpoint is
+   `https://<region>.codesigning.azure.net`, for example `https://eus.codesigning.azure.net`.
+2. Give the person validating the identity the **Artifact Signing Identity Verifier** role, then
+   complete a **Public** identity validation (organization or individual developer; portal only)
+   and create a **Public Trust** certificate profile from it. The certificate subject common
+   name becomes the publisher Windows shows.
+3. Register an **Entra application** for CI. Add a federated credential for GitHub Actions with
+   entity type **Environment**, environment `windows-signing` and the repository that runs the
+   workflows. The subject must match the one GitHub issues. This repository uses GitHub's
+   immutable subject format, which adds the owner and repository IDs:
+   `repo:MegaMek@13810529/mm-launcher@1389647105:environment:windows-signing`. Keep the
+   portal's ID-based suggestion; the name-only `repo:MegaMek/mm-launcher:...` form fails the
+   Azure login with `AADSTS70021`. For a fork, read its prefix from
+   `GET /repos/<owner>/<repo>/actions/oidc/customization/sub` (`sub_claim_prefix`) and append
+   `:environment:windows-signing`.
+4. Grant that application the **Artifact Signing Certificate Profile Signer** role on the
+   certificate profile (or the account). It needs no other role and no subscription access.
+5. In GitHub, create the `windows-signing` environment and limit its deployment branches to
+   `main` (Experimental releases, Core cuts and rehearsals) and `releases/*` (Core hotfixes).
+   Only jobs in that environment can obtain a token Azure accepts.
 
-Foundation onboarding uses the provided self-signed certificate first. After a successful
-integration and setup review, the Foundation orders/imports the production certificate.
-A production certificate showing `CSR PENDING` is not ready; do not try to replace it with
-the test certificate or turn on public signing.
+Both Core and Experimental releases are signed with the same certificate profile, so they share
+one publisher name and one SmartScreen reputation.
 
-Accept the organization invitation before confirming the separate CI user's email.
-Configure the SignPath project for the official **MegaMek/mm-launcher** repository, link
-its trusted GitHub build system and authorize the **test-signing** policy for the CI submitter.
-The project slug may differ from the repository name; verify the linked repository explicitly.
-Use an approved artifact configuration accepting a ZIP with exactly one
-`MegaMek-Launcher-<version>-windows-x64.msi`, enforcing the expected MSI metadata.
-Existing same-run unsigned MSI artifacts can be used as configuration samples; no private
-key is needed or exported.
+#### Current setup
 
-Set these repository Actions settings:
+| Item | Value |
+| --- | --- |
+| Validation | Public, individual developer (the project lead) |
+| Signing account | `megameksigning` in resource group `megamek-signing`, East US, Basic tier |
+| Certificate profile | `MegaMekLauncher` (Public Trust) |
+| Publisher | `David Nawton`; Windows shows this personal legal name, not a team name |
+| Entra app | `mm-launcher-signing`, with only the Certificate Profile Signer role and no client secret |
 
-| Setting | Kind | Value |
-| --- | --- | --- |
-| `SIGNPATH_ORGANIZATION_ID` | Variable | SignPath organization UUID |
-| `SIGNPATH_PROJECT_SLUG` | Variable | Project authorized for MegaMek/mm-launcher |
-| `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Variable | Approved ZIP/MSI configuration |
-| `SIGNPATH_TEST_CERTIFICATE_SHA256` | Variable | SHA-256 of the supplied self-signed test certificate's DER bytes, not its SHA-1 thumbprint |
-| `SIGNPATH_API_TOKEN` | Secret | Confirmed CI user's submitter token, without approver/admin privileges |
+Do not delete or recreate the certificate profile: SmartScreen reputation builds on it, and a new
+profile starts from none. Showing an organization name instead would need an organization
+validation of a registered legal entity and a new profile.
 
-Export/download the **public test certificate** from SignPath and compute its SHA-256.
-For a binary DER `.cer`, `Get-FileHash -Algorithm SHA256` gives that digest directly.
-A PEM/PKCS#7 file must first be decoded/exported as the individual signer certificate's DER;
-hashing its text/container is not the certificate pin. The workflow compares that independent
-pin with the certificate embedded in the returned MSI.
+#### Repository Actions variables
 
-Keep `LAUNCHER_SIGNING_ENABLED` unset or `false`. Production policy/certificate variables are
-not used by the rehearsal, and it cannot opt into Apple signing or receive Apple/release-bot
-credentials.
+All values are variables; no secret is stored.
 
-After explicit authorization, select **main** and dispatch
-**Maintenance: Test Windows signing (no publication)**.
-It accepts no arbitrary source/version/policy inputs, verifies the exact dispatched checkout,
-and captures the existing committed version and public configuration before calling the
-ordinary native workflow. All four native jobs and their tests must succeed before submission.
-It creates no candidate branch, tag, release or version change; GitHub permissions are read-only.
-The pinned official v3 SignPath action receives only the tested Windows MSI artifact ID,
-hardcodes `test-signing`, and waits for completion without an unsigned fallback.
+| Setting | Value |
+| --- | --- |
+| `LAUNCHER_SIGNING_ENABLED` | `true` only when releases should be signed |
+| `AZURE_CLIENT_ID` | Application (client) ID of the Entra app, a GUID |
+| `AZURE_TENANT_ID` | Directory (tenant) ID, a GUID |
+| `AZURE_SIGNING_ENDPOINT` | `https://<region>.codesigning.azure.net` |
+| `AZURE_SIGNING_ACCOUNT` | Artifact Signing account name |
+| `AZURE_SIGNING_PROFILE` | Certificate profile name |
+| `WINDOWS_SIGNING_PUBLISHER` | The certificate subject's exact common name, for example `David Nawton` |
 
-Windows opens both MSI databases read-only, verifies the unchanged product/version/upgrade
-identity, the independently pinned self-issued signer and presence of a timestamp, and retains
-the final checksum plus a bounded **test-only** inspection record and public certificate.
-Windows trust status is not treated as cryptographic acceptance of a self-signed signature.
-A mandatory Ubuntu verification job downloads that exact inspection artifact ID, rechecks
-all bytes and bindings, and uses `osslsigncode` to verify the Authenticode signature/file digest.
-Its temporary `-CAfile` contains only the pinned public test certificate; timestamp trust uses
-the runner's separate system CA bundle, and `-require-leaf-hash` independently pins the signer.
-The verifier must report successful timestamp verification: its zero exit alone can otherwise
-accept a current signer after a timestamp failure. OpenSSL also checks the self-signed
-certificate's signature. No certificate is imported into any machine/user trust store.
+Release preparation validates every value before creating a candidate and captures them as job
+outputs, so changing variables during a run does not change that run's identity or publisher.
 
-Only after those checks does the workflow retain `DO-NOT-INSTALL-test-signpath-<run>-<attempt>`
-with explicit `TEST-ONLY.txt` and verification marked `publicly_trusted: false`.
-Earlier unsigned/inspection artifacts are also test-only and are not successful verification.
-No MSI is installed/executed; do not distribute or install these onboarding results.
-Test evidence has a distinct purpose/schema and is rejected by production signing verification.
-Failures block completion; inspect the existing SignPath request before an authorized retry.
-Send the successful workflow/request to the Foundation for setup review. Configure/activate
-production signing separately after the production certificate is imported and its pin verified.
+#### Changing the certificate
 
-Offline tests cover planning, artifact bindings, mocked native verification failures,
-Windows identity/test-pin inspection and unchanged production trust guards. They do not prove
-live origin acceptance, actual SignPath signatures/timestamps or Windows installation.
-The local host must have PowerShell to execute the Windows mock guards; real cryptographic
-verification uses OpenSSL/osslsigncode on the Ubuntu runner.
+Moving to another certificate, such as from a maintainer's personal test profile to the
+project's release profile, only changes configuration:
 
-Offline release/signing contracts, including mocked PowerShell signature/identity guards:
+1. Set up the new account/profile, Entra app, federated credential and role as above. A new
+   tenant needs its own app.
+2. Update `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SIGNING_ENDPOINT`,
+   `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE` and `WINDOWS_SIGNING_PUBLISHER`.
+3. Run the rehearsal below and check the signed setup `.exe` before the next release.
+4. Remove the old federated credential or role assignment.
+
+SmartScreen reputation follows the certificate, so the first releases under a new publisher can
+show a warning until reputation builds.
+
+#### Windows signing rehearsal
+
+**Maintenance: Test Windows signing (no publication)** checks a certificate profile end to end
+without a release. Dispatch it from **main**; it rejects other refs and events. It runs in any
+repository, so a fork with its own Azure app, `windows-signing` environment and variables can
+rehearse before the main repository is configured. It ignores `LAUNCHER_SIGNING_ENABLED`.
+
+It runs the offline release tooling tests, validates and captures the Azure variables, builds the
+Windows setup `.exe` and MSI at the dispatched commit in the `windows-signing` environment, signs
+them and runs the same verifier. It then retains the signed setup `.exe`, MSI, checksums and the verification
+record as a 14-day `TEST-ONLY-Windows-signed-launcher-<run>-<attempt>` artifact. Use these to test
+SmartScreen and Smart App Control behavior; do not distribute them. It has read-only repository
+permissions and creates no candidate branch, tag, release or version change.
+
+Offline release and signing contracts:
 
 ```powershell
 python -B -m unittest discover -s scripts -p 'test_launcher_*.py'
 ```
 
-These tests do not prove certificate issuance, live SignPath origin acceptance, actual MSI
-Authenticode trust, signing approval, or Windows installation. Those need the approved account
-and a separately authorized end-to-end release/upgrade test.
-See the [official GitHub integration](https://docs.signpath.io/trusted-build-systems/github).
+These tests and the rehearsal do not prove SmartScreen reputation. That builds over time for
+each certificate.
 
 ### Optional Apple signing
 
@@ -561,7 +591,7 @@ Only after both platforms and aggregation succeed does it retain
 `TEST-ONLY-Apple-signed-launcher-<run>-<attempt>` with `TEST-ONLY.txt` and a bound manifest.
 Intermediate per-platform artifacts are not evidence that the whole rehearsal succeeded.
 No public release, tag, candidate branch, version change, automatic launcher update, production
-enablement, release-bot credential or SignPath request is involved.
+enablement, release-bot credential or Azure signing is involved.
 
 After separate authorization and merge to official main, select **main** and dispatch the
 rehearsal once. Notarization can take up to 30 minutes per architecture. On failure or timeout,
@@ -633,7 +663,16 @@ macOS's Installer wizard remain visible. Portable and development entry points a
 
 The helper waits for the original launcher process to exit, checks the staged
 checksum again, and launches Windows Installer with `/passive /norestart` and a
-verbose diagnostic log. It imports its own Windows PowerShell utility module
+verbose diagnostic log. It starts the system `msiexec.exe` directly with
+`System.Diagnostics.Process` (no shell launch) and waits on that process handle for its
+exit code; `Start-Process -Wait -PassThru` can return early with no exit code when
+another program intercepts the shell launch. The staged MSI is deleted only after that
+exit code is confirmed and Windows Installer no longer owns its `Global\_MSIExecute` mutex
+(up to 5 minutes; the mutex can outlive an installation, so an unowned or abandoned mutex
+counts as idle); otherwise the MSI is kept and the result says why. The helper never
+writes an empty result: anything unrecorded becomes `handoff failed: ...`. Empty reports
+from older helpers are shown once as a failed update with both log paths, then
+acknowledged so a later check can retry. It imports its own Windows PowerShell utility module
 explicitly, avoiding incompatible PowerShell 7 module search paths inherited by
 Java processes. Progress is visible without a setup wizard. Installer
 exit 0 is successful; 3010 is successful with a restart-required notice, never
@@ -678,7 +717,7 @@ Material Windows regressions execute the real helper script with harmless
 installer/launcher substitutes; they never run `msiexec` or install software.
 They cover parent shutdown, real Windows PowerShell report replacement,
 installer failure/cancellation, reboot-required success, checksum drift, cleanup
-warnings, report-write errors, and relaunch ordering. GUI tests exercise the
+warnings, MSI retention until the installer exits and its mutex is released, report-write errors, and relaunch ordering. GUI tests exercise the
 themed consent, and download tests cover byte progress and cancellation.
 
 Run the self-update regressions on Windows; only the second command needs a display:
@@ -758,6 +797,8 @@ can commit a version:
 2. In the repository's **Settings > Rules > Rulesets > Protect Main Branch**, add that App
    to the bypass list with **Always allow**. A pull-request-only bypass cannot perform this
    direct version commit. Keep code-owner review and the other protections for everyone else.
+   The App also creates and pushes `releases/*` branches: if a ruleset restricts those (or
+   branch creation), give the App the same **Always allow** bypass there.
    If additional active rulesets restrict main writes, the App must be explicitly authorized
    there too; the workflow must not weaken or disable protections.
 3. In **Settings > Secrets and variables > Actions > Variables**, add

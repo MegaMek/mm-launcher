@@ -42,6 +42,7 @@ import org.megamek.launcher.channel.FollowChannel;
 import org.megamek.launcher.channel.QuickInstallOption;
 import org.megamek.launcher.channel.QuickInstallSnapshot;
 import org.megamek.launcher.channel.SuiteTestData;
+import org.megamek.launcher.launch.GameCrash;
 import org.megamek.launcher.launch.LaunchObserver;
 import org.megamek.launcher.launch.LaunchOptions;
 import org.megamek.launcher.launch.LaunchOptionsStore;
@@ -952,7 +953,7 @@ class SimpleHomeSwingTest {
             JCheckBox checkbox = waitFor(
                     () -> find(frame, "showExperimentalReleasesCheckbox"));
             assertFalse(checkbox.isSelected());
-            assertEquals("Show Experimental releases", checkbox.getText());
+            assertEquals("Show Experimental game releases", checkbox.getText());
             JLabel warning = find(frame, "experimentalReleasesWarning");
             assertTrue(warning.getText().contains("may break things"));
 
@@ -974,6 +975,40 @@ class SimpleHomeSwingTest {
 
             assertEquals(2, pickerChannelCount(frame),
                     "opting in offers Experimental without changing installed channels");
+        } finally {
+            dispose(frame);
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Tag("native-gui")
+    void gameCrashIsShownAsTheGamesCrashAndReportedToTheGame() throws Exception {
+        Assumptions.assumeFalse(GraphicsEnvironment.isHeadless(),
+                "actual Swing controls require a display");
+        FakeServices services = new FakeServices(temp.resolve("crash.json"));
+        services.installed = true;
+        services.launchExitCode = 1;
+        services.writesCrashLog = true;
+        Path root = Path.of(services.first.canonicalRoot());
+        Path logs = Files.createDirectories(root.resolve("logs"));
+        LauncherFrame frame = onEdt(() -> new LauncherFrame(services));
+        try {
+            SwingUtilities.invokeAndWait(frame::showWindow);
+            SwingTestSupport.awaitSettled(frame);
+            SwingUtilities.invokeAndWait(() -> frame.launchDirectly(services.first, "mekhq"));
+            JDialog crashed = waitDialog(frame, "MekHQ crashed");
+            String details = onEdt(() -> ((JTextArea) find(crashed, "errorDetails")).getText());
+            assertTrue(details.contains("Java crashed inside MekHQ"), details);
+            assertTrue(details.contains("Exit code: 1\n"), details);
+            assertTrue(details.contains("Crash log: "
+                    + GameCrash.crashLogFile(root, services.launchTag)), details);
+            assertTrue(details.contains("Game logs folder: " + logs), details);
+            JButton report = find(crashed, "reportErrorButton");
+            assertEquals("Opens the MekHQ bug report form",
+                    report.getAccessibleContext().getAccessibleDescription(),
+                    "the report link leads to the game's tracker, not the launcher's");
+            assertNoShowingDialog(frame, "Game exited with code 1");
+            SwingUtilities.invokeAndWait(crashed::dispose);
         } finally {
             dispose(frame);
         }
@@ -1911,6 +1946,52 @@ class SimpleHomeSwingTest {
 
     @Test
     @org.junit.jupiter.api.Tag("native-gui")
+    void missingGameJavaKeepsSettingsOpenAndCanBeReplaced() throws Exception {
+        Assumptions.assumeFalse(GraphicsEnvironment.isHeadless());
+        Path registry = temp.resolve("missing-java.json");
+        FakeServices services = new FakeServices(registry);
+        services.installed = true;
+        services.main = services.first;
+        Path removed = temp.resolve("removed-jdk").resolve("bin").resolve("java.exe")
+                .toAbsolutePath().normalize();
+        new LauncherSettingsStore(registry).writeDefaultJava(removed, 21);
+        LauncherFrame frame = onEdt(() -> new LauncherFrame(services, unavailableNews()));
+        try {
+            SwingUtilities.invokeAndWait(frame::showWindow);
+            SwingUtilities.invokeAndWait(waitButton(frame, "settingsButton")::doClick);
+            JButton change = waitButton(frame, "changeDefaultJavaButton");
+            onEdt(() -> {
+                assertNull(find(frame, "settingsErrorMessage"),
+                        "a removed Game Java must not make Settings unreadable");
+                assertEquals(removed.toString(),
+                        ((javax.swing.JTextField) find(frame, "defaultJavaPath")).getText());
+                JLabel status = find(frame, "defaultJavaStatus");
+                assertEquals(LauncherTheme.WARNING, status.getForeground());
+                assertNotNull(status.getToolTipText());
+                return null;
+            });
+
+            SwingUtilities.invokeAndWait(change::doClick);
+            JDialog selector = waitDialog(frame, "Change default Java");
+            SwingUtilities.invokeAndWait(waitButton(selector, "confirmJavaSelectionButton")::doClick);
+            Path current = new org.megamek.launcher.launch.JavaRuntime().currentExecutable();
+            waitUntil(() -> {
+                javax.swing.JTextField path = find(frame, "defaultJavaPath");
+                return path != null && current.toString().equals(path.getText());
+            });
+            onEdt(() -> {
+                JLabel status = find(frame, "defaultJavaStatus");
+                assertTrue(status.getText().startsWith("Java "), status.getText());
+                assertNull(status.getToolTipText());
+                return null;
+            });
+        } finally {
+            dispose(frame);
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Tag("native-gui")
     void successfulGameExitDuringSettingsLoadDoesNotReloadOrShowBusyDialog()
             throws Exception {
         Assumptions.assumeFalse(GraphicsEnvironment.isHeadless());
@@ -2316,6 +2397,9 @@ class SimpleHomeSwingTest {
         private volatile boolean launched;
         /** When set, the launched game keeps running until the test counts it down. */
         private volatile CountDownLatch launchExit;
+        private volatile int launchExitCode;
+        private volatile boolean writesCrashLog;
+        private volatile String launchTag;
         private volatile InstallationRecord previewedRecord;
         private volatile LaunchOptions previewedOverrides;
         private volatile String previewedProduct;
@@ -2667,7 +2751,8 @@ class SimpleHomeSwingTest {
         }
 
         @Override
-        public int launch(InstallationRecord record, String product, LaunchObserver observer)
+        public int launch(InstallationRecord record, String product, LaunchObserver observer,
+                          String launchTag)
                 throws IOException, InterruptedException {
             launchAttempts.incrementAndGet();
             launched = true;
@@ -2678,7 +2763,13 @@ class SimpleHomeSwingTest {
             if (exit != null && !exit.await(30, TimeUnit.SECONDS)) {
                 throw new IOException("The test never let the launched game exit");
             }
-            return 0;
+            this.launchTag = launchTag;
+            if (writesCrashLog) {
+                // Plays Java crashing: it writes the crash log the launch named.
+                Files.writeString(GameCrash.crashLogFile(Path.of(record.canonicalRoot()), launchTag),
+                        "# A fatal error has been detected by the Java Runtime Environment\n");
+            }
+            return launchExitCode;
         }
 
         private static InstallationRecord record(String suffix, String name, Path root,

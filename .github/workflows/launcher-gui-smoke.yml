@@ -6,7 +6,7 @@ run-name: Desktop UI checks - ${{ github.event_name }} (${{ github.head_ref || g
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, "releases/**"]
     paths:
       - ".github/workflows/launcher-gui-smoke.yml"
       - "build.gradle.kts"
@@ -76,6 +76,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          # Hosted runners preinstall older Temurin builds; always fetch the newest 21.
+          check-latest: true
       - uses: gradle/actions/setup-gradle@v4
       - name: Desktop tests on Windows
         if: runner.os == 'Windows'

@@ -11,7 +11,8 @@ pairs: Windows x64 setup `.exe` (plus the `.msi` it chains, published only so la
 Intel and Apple Silicon, plus a Java-bundled Linux x64 portable `tar.gz` and its checksum for
 distributions without `apt-get` or `dnf` (for example Arch-based ones). It does not build or upload
 the other portable archives,
-install packages on CI runners, create a release, sign, or notarize. The separate
+install packages on CI runners, create a release, sign, or notarize. A separate job also builds
+the Linux x64 Flatpak bundle and its checksum (see [Flatpak](#flatpak)). The separate
 manual `Publish launcher release` workflow reuses these same builds and tests before publication,
 with independent, disabled-by-default Windows and Apple signing/notarization modes.
 Only an official release call can opt the reusable Mac packaging jobs into Apple credentials. Each
@@ -109,7 +110,10 @@ the helper records its result before reopening the launcher; the next launch con
 the installed version and quietly saves clean success in local diagnostics, without a
 success popup. On Windows a failed update rolls back to the previous launcher, which the
 helper reopens to show the failure. Failures, restart-required notices and staged installer cleanup warnings remain
-visible. Settings offers a manual check.
+visible. Settings offers a manual check. Update checks read the latest Core (stable) release; with
+**Get Experimental launcher updates** on, they take the newest published release of either channel,
+paging through the release list (up to ten pages of 30) until they reach the newest Experimental
+build, and fail the check rather than decide from a partial list.
 macOS uses the matching Intel or Apple Silicon package and opens Apple's Installer,
 including its normal authorization and security checks. The helper waits for Installer to
 close and confirms the package receipt and app version before reopening.
@@ -136,7 +140,8 @@ details are saved in local operation logs. Old reports without a target remain a
 previous result, not a claimed successful update, after checking that the old
 helper is absent and the system confirms the current installation. A successful installation
 with staged installer cleanup failure is reported as a cleanup warning, not as an
-installation failure. Pending or unrecognized results remain for review; a
+installation failure. Pending or unrecognized results remain for review, except that an
+empty Windows result from an older helper is shown as a failed update and acknowledged; a
 completed result is acknowledged before the release lookup, even when offline.
 Helper output and installer diagnostics are retained beside the registry
 as `msi-update-helper.log` and `msi-update-installer.log` on Windows (a failed installation's
@@ -153,76 +158,110 @@ Gatekeeper, package-manager trust policy, or administrator authorization.
 
 ### Publishing a launcher release
 
+The launcher has the same two release channels as the MegaMek game suite:
+
+- **Experimental** builds are published from `main` as GitHub prereleases. Only players who turn on
+  **Get Experimental launcher updates** in Settings receive them.
+- **Core** builds are published from a `releases/<major>.<minor>` branch as the stable release.
+  Everyone receives them. Critical fixes for Core are made on that branch, so a hotfix never includes
+  Experimental work from `main`.
+
+Both channels share one version counter per line. For example, `main` publishes Experimental
+`0.15.1` to `0.15.4`. Cutting Core then publishes `0.15.5`, creates `releases/0.15` at it, and moves
+`main` to `0.16.0`. Core hotfixes continue from `0.15.6`, and the next Experimental build is `0.16.1`.
+
 The manually dispatched `Publish launcher release` workflow is independent of the game-suite
-coordinator. Select **main** and click **Run workflow**, with no version field. It increments the
+coordinator. Click **Run workflow**, choose a release type, and select the branch it expects:
+
+| Release type | Branch | Result |
+|---|---|---|
+| `experimental` | `main` | Prerelease; fast-forwards `main` to the version commit. |
+| `cut-core` | `main` | Stable release; creates `releases/<line>` at it and moves `main` to the next minor line. |
+| `core` | `releases/<line>` | Stable hotfix; fast-forwards that release branch. |
+
+There is no version field. The workflow increments the
 committed patch version (for example `0.14.5` to `0.14.6`), prepares a version-only commit on
 `release-candidates/<version>/<run-id>` using a dedicated release bot, and captures that
-exact candidate. **Main's version does not change during preparation or builds.** It refuses forks, other
-branches, stale dispatches, existing candidate tags/releases (including drafts), and a version
-not newer than every published stable launcher release. It never runs automatically on pushes
-or pull requests. Major/minor version changes remain explicit source changes.
+exact candidate. **The release branch's version does not change during preparation or builds.** It refuses forks,
+the wrong branch for the release type, a release branch whose version belongs to another line, stale dispatches,
+existing candidate tags/releases (including drafts), and a version not newer than every release in its line.
+Every branch and version change a release makes (the branch it updates or creates, and for a Core cut the
+next-line version `main` moves to) is derived and checked during preparation, before anything is written,
+so a cut whose next line would be invalid or already used is refused up front rather than after publishing.
+While a cut's finalization hasn't moved `main` to the next line, Experimental releases from `main` are refused.
+It never runs automatically on pushes or pull requests. Major/minor version changes are otherwise explicit source changes.
+
+Fixes merged to `main` with the **Backport** label are copied to the newest `releases/*` branch by the
+`Backport merged pull requests` workflow, which opens a pull request there (a `backport <branch>` label
+names another branch). It uses `BACKPORT_APP_ID` and `BACKPORT_APP_PRIVATE_KEY` when configured, otherwise
+the Actions token, whose pull requests need CI started by hand. Patch pull requests are merged by hand once
+their build passes; unlike MegaMek's, the launcher's backport workflow never merges automatically.
 
 The workflow calls the ordinary native-installer CI at the captured candidate commit and
-waits for all four platforms' builds, package inspections, required headless tests, and release tooling
-tests to pass. A read-only release-assets job stages this run's six installers, the Linux portable
-archive and their seven checksum
-files, validates any enabled Apple notarization
+waits for all four platforms' builds, the Flatpak build, package inspections, required headless tests,
+and release tooling tests to pass. A read-only release-assets job stages this run's six installers, the
+Linux portable archive, the Flatpak bundle and their eight checksum
+files, optionally signs and verifies the Windows setup `.exe` and MSI, validates any enabled Apple notarization
 records from the Mac packaging jobs, and retains one immutable final asset
 set. The write-enabled publication job downloads that exact artifact ID, checks the filenames and
 hashes, creates `v<version>` at the tested commit, and uploads the complete asset set. GitHub must
 report the expected uploaded asset IDs, sizes, URLs, and SHA-256 digests, including the digest used
-by native self-update. All installers must fit the updater's 300 MiB limit.
+by native self-update. All installers must fit the updater's 300 MiB limit. Release notes list the
+changes since the previous release of the same channel.
 
-Publication goes straight to a stable release in that same run, with no draft-review approval
+Publication goes straight to a published release in that same run, with no draft-review approval
 stage. The upload operation briefly uses GitHub's draft flag so an incomplete asset set cannot
-become the update target; it is cleared automatically only after verification. The workflow then
-verifies the official latest-stable endpoint. Windows and Mac signing remain independently disabled
+become the update target; it is cleared automatically only after verification. Core releases then
+verify the official latest-stable endpoint; Experimental prereleases never become latest. Windows and Mac signing remain independently disabled
 until their approved credentials are configured and explicitly activated. Linux installers remain
 unsigned. A separate finalization job downloads the same final artifact ID and rechecks
-the published release, latest endpoint,
-tested tag, and version-only candidate, then fast-forwards `main` without force. Main must
-still match the captured base commit; concurrent work is never overwritten.
+the published release, latest endpoint (Core only),
+tested tag, and version-only candidate, then fast-forwards the dispatched branch without force. The branch must
+still match the captured base commit; concurrent work is never overwritten. A Core cut instead creates
+`releases/<line>` at the candidate and moves `main` to the next line with a version-only commit, so
+its rerun is safe and it never overwrites a `main` that moved meanwhile.
 During upload, GitHub may give draft assets a temporary `untagged-...` download address.
 The publisher accepts it only when it matches that draft's official release-page address and
 the exact asset name. Once published, every download address must use the final `v<version>`
 tag, including on the latest-stable endpoint. Asset IDs, sizes, states and SHA-256 checks remain
 mandatory throughout.
 
+Launchers released before the channels existed only read the latest stable release, so they
+ignore Experimental builds. Ship the first channel-aware launcher as Core (run `cut-core`), so
+those players can reach the Settings option.
+
 The release bot needs one-time installation, repository-scoped Contents write permission, an
-explicit protected-main ruleset bypass, the `LAUNCHER_RELEASE_APP_ID` Actions variable, and
+explicit ruleset bypass for `main` and `releases/**` (it pushes both and creates release branches), the `LAUNCHER_RELEASE_APP_ID` Actions variable, and
 the `LAUNCHER_RELEASE_APP_PRIVATE_KEY` Actions secret. Preparation and finalization each use
 a fresh, repository-scoped App token, revoked at the end of their job; neither token is
 passed to builds or publication. See
 [release bot setup](docs/archive-distribution-contract.md#release-bot-setup).
 
-Windows signing is **off** when `LAUNCHER_SIGNING_ENABLED` is unset or `false`.
-**Signing the setup `.exe` is not implemented yet:** the SignPath flow below was built for
-the former single-MSI asset, and a Burn bundle needs MSI, engine and bundle signing passes.
-Until that exists, enabling `LAUNCHER_SIGNING_ENABLED` (and the test-signing workflow) fails at
-planning with an explicit error, and Windows releases ship unsigned.
-Enabling it requires the approved SignPath organization/project/policy/artifact configuration,
-submitter token, and signing certificate SHA-256. Invalid flags or incomplete enabled
-configuration fail before candidate creation. Once enabled, signing, trusted Authenticode,
-timestamp, certificate-pin, MSI identity or final-checksum failures block publication; there is
-no unsigned fallback. Production signing runs only in the official manually dispatched release workflow,
-never in PR or ordinary native-installer builds. The service waits up to one hour for the
-configured signing approval; timeout/rejection leaves the candidate unpublished.
+Windows signing is **off** when `LAUNCHER_SIGNING_ENABLED` is unset or `false`, and Windows
+releases ship unsigned. When enabled, the official release signs through
+[Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/): the launcher
+executable, the MSI's install-folder custom action, the MSI, the setup `.exe`'s Burn engine and
+the setup `.exe` itself are each signed and timestamped on the Windows runner, in that order
+(the engine is detached from the bundle, signed and reattached before the bundle is signed).
+Sign-in uses GitHub OIDC, so the repository stores no
+signing secret. Every Azure value is an Actions variable, so moving to another identity or
+certificate profile (for example, from a maintainer's test certificate to the project's
+release certificate) only changes variables. Invalid flags or incomplete enabled configuration fail
+before candidate creation. Once enabled, a missing signature, a wrong publisher, a missing
+timestamp or a stale checksum blocks publication; there is no unsigned fallback. Production
+signing runs only in the official manually dispatched release workflow, never in PR or ordinary
+native-installer builds.
 See [optional Windows signing setup](docs/archive-distribution-contract.md#optional-windows-signing).
-The integration can be prepared without an account, but **real signing remains unverified until
-Foundation approval, service configuration and an authorized end-to-end release test**.
 
 The **Maintenance:** workflows are manual-only signing rehearsals and diagnostics.
 They do not run on pushes or pull requests and do not publish releases.
 
-For Foundation onboarding, use **Maintenance: Test Windows signing (no publication)**
-from **main**, after its project/artifact settings, CI submitter token and
-`SIGNPATH_TEST_CERTIFICATE_SHA256` are configured. It hardcodes `test-signing`, builds/tests
-the unchanged main commit through ordinary native CI, and verifies the self-signed MSI using
-an isolated pinned certificate without modifying any trust store. Results are test-only
-Actions artifacts, never releases or updates; do not distribute or install them.
-Keep `LAUNCHER_SIGNING_ENABLED` disabled. Send the successful run to the Foundation for setup
-review and production certificate provisioning.
-See [test-signing onboarding](docs/archive-distribution-contract.md#signpath-test-signing-onboarding).
+To test a certificate profile before a release, dispatch
+**Maintenance: Test Windows signing (no publication)** from **main** (a fork works too, with its own
+Azure settings). It builds, signs and verifies the setup `.exe` and MSI with the configured profile and
+retains them as a 14-day **TEST-ONLY** Actions artifact for SmartScreen and Smart App Control
+testing. It never creates a release, tag or version change, and ignores `LAUNCHER_SIGNING_ENABLED`.
+See [signing rehearsal](docs/archive-distribution-contract.md#windows-signing-rehearsal).
 
 Apple signing is **off** when `APPLE_SIGNING_ENABLED` is unset or `false`.
 When enabled, the existing Intel and Apple Silicon Mac runners use temporary keychains and
@@ -269,7 +308,10 @@ See [the distribution contract](docs/archive-distribution-contract.md) for valid
 The desktop default registry is `%LOCALAPPDATA%\MegaMek Launcher\launcher-registry.json`
 on Windows, `~/Library/Application Support/MegaMek Launcher/launcher-registry.json`
 on macOS, and `$XDG_STATE_HOME/MegaMek Launcher/launcher-registry.json` on Linux
-(fallback `~/.megamek-launcher/launcher-registry.json`). On first default GUI
+(fallback `~/.megamek-launcher/launcher-registry.json`). Links in these platform
+base folders (`user.home`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `LOCALAPPDATA`) are
+resolved once, so Fedora Atomic systems such as Bazzite, where `/home` links to
+`/var/home`, work; every launcher folder below them still rejects links. On first default GUI
 launch, a valid schema-3 registry from the previous `MegaMek` location is
 copied along with its launcher settings, receipt/metadata directory, and logs
 to a new directory via atomic rename. The old state remains intact as a
@@ -333,6 +375,113 @@ used by installer CI. `--version` and
 See the [archive distribution contract](docs/archive-distribution-contract.md) for layouts,
 program-files/user-data separation, native runner coverage, and release limitations.
 
+## Flatpak
+
+The [`flatpak/`](flatpak) templates repackage the Java-bundled Linux x64 portable archive as a
+Flatpak. On Linux x64, `./gradlew buildFlatpakBundle` stages them under
+`build/packaging/flatpak/manifest` with the launcher version, archive name and source commit date filled
+in, runs `flatpak-builder`, and writes `MegaMek-Launcher-<version>-linux-x64.flatpak` and its
+`.sha256` file to `build/distributions/`. It is not part of `build` and installs nothing. It needs
+`flatpak`, `flatpak-builder` and the manifest's runtime and SDK:
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+./gradlew buildFlatpakBundle
+flatpak install --user build/distributions/MegaMek-Launcher-<version>-linux-x64.flatpak
+flatpak run org.megamek.launcher
+```
+
+The bundle names Flathub as its runtime repository, so installing it elsewhere fetches the
+runtime. The bundle has no application repository, so `flatpak update` refreshes only that runtime,
+not the launcher or its bundled Java.
+
+The bundle is a release asset. The **Launcher build checks** workflow's `Flatpak bundle - linux-x64`
+job builds it on every installer run, checks its checksum, starts the launcher in the runtime
+players get without installing it, checks that runtime's `flock` (every game launch needs it), and
+uploads it as `MegaMek-Launcher-linux-x64-flatpak-installers`, which the release workflow stages
+with the other packages. In ordinary CI the job uses `continue-on-error`, so a Flatpak or Flathub
+failure is visible without failing the run. A release candidate does not: if the Flatpak fails, the
+release fails.
+
+The launcher can't update itself inside Flatpak. When a newer release exists it offers to open the
+release page; players download the new `.flatpak` and install it over the old one, which keeps games
+and settings.
+
+The manifest grants the home folder, because Swing's file choosers do not use Flatpak's file portal:
+without it players could not choose install folders, adopt existing installs, or open files from
+`~/Downloads` in the games. Folders outside home, such as other drives, are unavailable unless the player
+grants them, for example with `flatpak override --user --filesystem=/path org.megamek.launcher`.
+Flatpak still redirects `XDG_DATA_HOME` and `XDG_STATE_HOME` to `~/.var/app/org.megamek.launcher/`, so the
+default install folder and the registry are separate from `.deb`/`.rpm` installs. Games run in the
+same sandbox with the same permissions, and the native packages' per-game desktop entries are not
+installed.
+
+Every Flatpak run has its own process list, so process IDs cannot show whether a game is still running.
+Games started in Flatpak instead hold a lock file for as long as they run; see
+[the update contract](docs/real-update-contract.md#launchupdate-coordination-and-limitation).
+
+The [Flathub build](#flathub) replaces this bundle once it is published.
+
+### Flathub
+
+Flathub's `org.megamek.MegaMek` app, which used to install MegaMek alone, becomes the launcher. The
+ID stays the same because Flathub doesn't allow renaming it, so existing players receive the
+launcher as an ordinary update. Flathub builds from source, so the [`flathub/`](flathub) folder holds
+what its manifest needs:
+
+| File | Purpose |
+| --- | --- |
+| `org.megamek.MegaMek.desktop` | Desktop entry. |
+| `org.megamek.MegaMek.metainfo.xml` | AppStream metadata. `stageFlathub` fills in the version and the source commit's date. |
+| `mm-launcher` | Starts the launcher with the OpenJDK 21 SDK extension's Java in `/app/jre`. |
+| `gradle-sources.json` | Every Maven artifact the build downloads, with SHA-512 hashes, for flatpak-builder to fetch before the offline build. |
+| `offline.init.gradle.kts` | Makes Gradle resolve plugins and dependencies only from `offline-repository/`. |
+| `sources.init.gradle.kts` | Regenerates `gradle-sources.json`. |
+
+`./gradlew stageFlathub` writes the complete `/app` layout (launcher jars, `bin/mm-launcher`, desktop
+entry, metainfo, icons and licenses) to `build/packaging/flathub/app`. It is not part of `build`. The
+release date comes from `git log`; a source without Git metadata must set `SOURCE_DATE_EPOCH`.
+
+The manifest lives in [flathub/org.megamek.MegaMek](https://github.com/flathub/org.megamek.MegaMek).
+Flathub doesn't accept AI-generated or AI-assisted manifests, pull requests or pull request text,
+so a maintainer writes and submits them. It needs:
+
+- The `org.freedesktop.Platform` runtime and SDK, and the
+  `org.freedesktop.Sdk.Extension.openjdk21` SDK extension. The extension's `install.sh` copies its Java
+  runtime to `/app/jre`, which the wrapper and every game use.
+- Three sources: this repository as a `git` source pinned to a release tag and commit, the Gradle
+  distribution from `gradle/wrapper/gradle-wrapper.properties` with its SHA-256, and a copy of
+  `flathub/gradle-sources.json` from the same tag.
+- A build that runs that Gradle distribution with the extension's `JAVA_HOME` as
+  `gradle --offline -I flathub/offline.init.gradle.kts stageFlathub`, then copies
+  `build/packaging/flathub/app/.` into `/app`.
+- The same `finish-args` as [`flatpak/org.megamek.launcher.yml`](flatpak/org.megamek.launcher.yml).
+- `x-checker-data` on the git source that follows
+  `https://api.github.com/repos/MegaMek/mm-launcher/releases/latest`. That endpoint never returns
+  experimental prereleases, which Flathub must not ship. Flathub's bot then opens an update pull
+  request after each stable release.
+
+A release whose `gradle-sources.json` changed also needs the new copy in that pull request, or the
+offline build fails. Releases that keep their dependencies don't.
+
+After changing a plugin or dependency, regenerate the file and commit it:
+
+```bash
+./gradlew -I flathub/sources.init.gradle.kts flatpakGradleGenerator --no-configuration-cache
+```
+
+The **Launcher Flathub readiness** workflow runs on x64 and arm64, the architectures Flathub builds.
+It fails if `gradle-sources.json` is stale, downloads only the listed artifacts with
+[`scripts/launcher_flathub.py`](scripts/launcher_flathub.py), runs `stageFlathub` offline with an
+empty Gradle cache, validates the desktop entry and metainfo with `desktop-file-validate` and
+Flathub's `flatpak-builder-lint`, and starts the staged launcher. It publishes nothing.
+
+Inside the Flathub app the launcher can't update itself either. When a newer stable release exists it
+tells players to update from their software app or with `flatpak update org.megamek.MegaMek`. Flathub
+ships only Core releases, so the app hides the **Get Experimental launcher updates** setting and
+ignores it if it was turned on before. Showing Experimental game releases is unaffected.
+
 ## Per-application Home and installation management
 
 After onboarding, Home is application-oriented. MegaMek, MekHQ, and MegaMekLab each have an
@@ -382,18 +531,23 @@ or **Some installations could not be checked**. Available updates are shown only
 repeat an obvious post-install “ready” message or place status text above navigation.
 
 The title bar shows the packaged MegaMek Launcher version (or "development build" outside a
-packaged release). Settings also includes **Releases**, **Launcher update** on supported native
-installations, **Community**, and **Latest news**. **Releases** holds **Show Experimental releases**
+packaged release). Settings opens with **Appearance**, where **Theme** and **Language** sit side by
+side above **Play intro animation**. Settings also includes **Releases** (titled **Releases and
+updates** on supported native installations), **Community**, and **Latest news**. **Releases** holds
+**Show Experimental game releases**
 (off by default) with the warning
 that Experimental builds help us test and may break things. Turning it on first asks for
 confirmation: Experimental releases are for testing and features may break or be incomplete.
 Cancel leaves it off. Turning it on only adds Experimental
 choices to quick install, the version picker, and adoption; it never changes an installed copy's
-channel. It is saved in launcher settings. Latest news reads the official MegaMek Atom feed once per launcher window,
+channel. It is saved in launcher settings. On supported native installations the same section adds
+**Get Experimental launcher updates** (off by default), which offers this launcher's own
+Experimental builds after a confirmation and shares the warning, then **Check for launcher update**. Turning it off never downgrades: the launcher keeps its
+version until a newer Core launcher is out. Latest news reads the official MegaMek Atom feed once per launcher window,
 independently of installation checks, and shows up to three dated headlines linking to official
 posts. **All news** opens the blog archive even if the feed cannot be loaded; news never blocks
-the launcher. At wide window sizes Settings places Game Java, Diagnostics, and
-Launcher update in one column beside Community and Latest news in an equally wide
+the launcher. At wide window sizes Settings places Appearance, Releases, Game Java, and
+Diagnostics in one column beside Community and Latest news in an equally wide
 column; narrower windows stack the groups in reading order above the fixed bottom
 navigation. News titles, **Join Discord**, and **All news** use unboxed, underlined accent-color
 links with keyboard focus/activation; dates appear separately in smaller muted text.
@@ -413,6 +567,16 @@ the left-aligned change action, and **View logs** opens a styled local viewer.
 **Report a bug** (Settings → Diagnostics, the Home community links, and **Report this problem** in
 error dialogs) opens a helper that saves a sanitized diagnostics ZIP and opens this repository's
 bug report form with the launcher version, install type, operating system, and Java filled in.
+Each game launch tells Java, through `-XX:ErrorFile`, to write any crash log to a file of its own in
+the installation folder (`hs_err_launch_<id>.log`). When a game exits with an error and that file
+exists, or the exit code is a Windows crash status (`0xC…`), the launcher shows
+**\<game\> crashed** instead. Nothing else is searched or read, so another running copy or another
+Java program is never blamed on the launch. A player's own `-XX:ErrorFile` option is left alone.
+The dialog says Java crashed inside the game, gives the exit
+code in hex with its plain meaning, the crash log path, and the game's logs folders that exist
+(`logs`, `data/logs`), and its
+**Report this problem** link opens that game's bug report form. Other error exits, such as exit
+code 1 with no crash log or -1 from a forced end, keep the **Game exited with code N** error.
 Settings displays the effective runtime whether it is automatic or explicitly selected. The
 selector uses the same map-style controls. No JRE is
 downloaded or installed by the application; installed/native launcher
@@ -482,7 +646,7 @@ styled map-color popup containing exactly:
 2. **Install latest MegaMekLab Core**
 
 Core is for playing. Experimental builds help us test and may break things, so they are opt-in:
-when **Show Experimental releases** is on in Settings (it is off by default), the popup also
+when **Show Experimental game releases** is on in Settings (it is off by default), the popup also
 offers:
 
 3. **Install latest MekHQ Experimental**
@@ -492,7 +656,7 @@ offers:
 Each available row includes its validated suite version in parentheses. One background
 snapshot per launcher-window session discovers complete suite records for the offered channels,
 validates all three exact product references before offering any product, and caches
-release IDs. Changing **Show Experimental releases** discards that snapshot so the next Home
+release IDs. Changing **Show Experimental game releases** discards that snapshot so the next Home
 visit loads the matching choices. The record's mandatory SHA-256 remains authoritative when GitHub omits its digest.
 There is no website YAML or independent-latest-release fallback. While it loads, both install segments are visibly disabled and removed from
 keyboard focus, while **Use existing installation** remains available. Failure keeps installation
@@ -620,7 +784,7 @@ product, so managed Home never gains launch buttons from a mixed or title-inferr
 The Installations page's dark **Install another version** dialog defaults to MekHQ and Core. Its
 top text recommends Core for most players who want to play the game and, when Experimental is
 offered, says Experimental releases are for testing and may break or be incomplete. Its
-**Release type** select offers Experimental only when **Show Experimental releases** is on.
+**Release type** select offers Experimental only when **Show Experimental game releases** is on.
 Its Product/Release type/**Fetch releases** row discovers bounded complete records and shows one page
 of product targets from records of the selected channel, newest first. Page one contains the
 current product exactly once.
@@ -667,7 +831,7 @@ whose version is older than the first Core release (0.51.01), are marked **Legac
 update actions, and no migration: the old copy is never updated. While no Core copy is
 installed, the Installations header shows a highlighted **Install Core** button first, which
 starts the normal Core install as a new copy in its own folder and leaves existing copies
-unchanged. The "Preferred for" line sits directly under each card's name. Imported
+unchanged. A copy whose folder is gone does not decide which package it installs. The "Preferred for" line sits directly under each card's name. Imported
 folders receive no channel sidecar or ownership receipt unless the separate exact-ancestor
 adoption succeeds. A check reads canonical channel and exact release metadata
 only; it downloads no package and changes no installed files. If an update is recommended,
@@ -812,7 +976,7 @@ menu offers **Enable updates…**; suffixed nightly/snapshot or unreadable versi
 official release and are not offered it. Incomplete or corrupt managed metadata never gets that action.
 
 The opt-in flow shows the statically detected applications/version and a fixed future channel
-(Core by default, or Experimental when **Show Experimental releases** is on). It treats that information only as a candidate. Before
+(Core by default, or Experimental when **Show Experimental game releases** is on). It treats that information only as a candidate. Before
 offering Enable, the launcher resolves one exact release in the matching fixed official
 repository, requires its bounded asset name/size and validated official URL, downloads that
 package once, verifies a valid published SHA-256 when present (or records the SHA-256 computed

@@ -49,7 +49,7 @@ remain unsupported and launch-only.
 
 The GUI's **Fetch releases** action uses bounded complete-record discovery and pages product
 targets from records of the selected Core or Experimental channel, newest first. Experimental is
-offered only when **Show Experimental releases** is on. Page one contains the current product
+offered only when **Show Experimental game releases** is on. Page one contains the current product
 exactly once.
 Every displayed target requires all three product references to validate. Its source is the
 exact record asset, retained through planning and revalidation rather than re-resolving latest.
@@ -57,7 +57,7 @@ There is no website pointer, unclassified repository-history, or inferred-channe
 No picker metadata action downloads package bytes.
 
 Empty Home has a separate frame-scoped current snapshot contract. One background attempt resolves
-the three Core quick-install choices (six when **Show Experimental releases** is on) while both
+the three Core quick-install choices (six when **Show Experimental game releases** is on) while both
 install segments are disabled and **Use existing installation** remains enabled. Unavailable
 channels have disabled entries and explicit reasons. With Experimental shown, Experimental can
 remain installable when the default Core has no record. Changing the option discards the snapshot. Failure or partial
@@ -77,7 +77,10 @@ case/Unicode aliases, duplicates, and file/parent collisions are rejected, as ar
 devices, FIFOs, sparse/unknown entries, multiple roots, and reserved `.mm-launcher` state. The
 single wrapper directory is removed when publishing, so the selected destination itself is the
 application root. `InstallationInspector` then verifies the supported static layout and that the
-selected application is present. It does not classload or execute artifacts.
+selected application is present. It does not classload or execute artifacts. The root folder's
+created and modified times must stay the same across one full inspection. Network shares can
+report them a moment late, so a changed root is inspected up to three times, a second or two apart,
+before it fails. Where the file system reports a folder ID, a different ID fails at once.
 
 The shared legacy/CLI installer requires the destination parent to already exist, be real,
 canonical, and writable. The normal GUI planner may create at most four individually quoted real
@@ -184,6 +187,10 @@ versions and uses the primary product's build as the bundle display; ownership s
 verified official bytes. Record-authorized archives must also report the expected primary version.
 
 ## Failure and recovery
+
+Before downloading, the launcher checks that the destination's drive has three times the package
+size free. If not, nothing is written and the result is "Not enough disk space" with the amount to
+free.
 
 Ordinary pre-publication failures remove only this operation's staging tree. Abrupt process or
 machine termination can leave a sibling named `.mm-launcher-install-<uuid>`; it is private staging,

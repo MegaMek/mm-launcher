@@ -492,6 +492,22 @@ class LauncherSwingSmokeTest {
                         .setSelectedItem(initial));
             }
             waitFor(() -> services.appearance().theme() == initial);
+            JComboBox<?> languageCombo = findCombo(frame, "languageCombo");
+            Component languageNote = component(frame, "languageRestartNote");
+            assertFalse(onEdt(languageNote::isVisible), "the restart note waits for a language change");
+            assertEquals(org.megamek.launcher.internationalization.I18n.getText("Settings.language.restart"),
+                    onEdt(languageCombo::getToolTipText));
+            int openedIndex = onEdt(languageCombo::getSelectedIndex);
+            int otherIndex = openedIndex == 0 ? 1 : 0;
+            try {
+                SwingUtilities.invokeAndWait(() -> languageCombo.setSelectedIndex(otherIndex));
+                assertTrue(onEdt(languageNote::isVisible), "a pending language shows the restart note");
+            } finally {
+                SwingUtilities.invokeAndWait(() -> languageCombo.setSelectedIndex(openedIndex));
+            }
+            assertFalse(onEdt(languageNote::isVisible), "choosing the open language hides the note again");
+            Object openedTag = ((LauncherFrame.LanguageChoice) onEdt(languageCombo::getSelectedItem)).tag();
+            waitFor(() -> java.util.Objects.equals(services.language(), openedTag));
             JButton logs = waitForButton(frame, "viewOperationLogsButton");
             SwingUtilities.invokeAndWait(logs::doClick);
             JDialog logViewer = owned(frame, "Local operation logs");
@@ -969,6 +985,46 @@ class LauncherSwingSmokeTest {
                     "expected input errors do not open developer diagnostics");
             assertTrue(detail.getBorder().getBorderInsets(detail).top > 0,
                     "failure heading and body retain visible separation");
+        } finally {
+            dispose(frame);
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Tag("native-gui")
+    void progressDialogShowsNotEnoughSpaceAsAPlainResult() throws Exception {
+        Assumptions.assumeFalse(GraphicsEnvironment.isHeadless(),
+                "actual Swing progress controls require a display");
+        LauncherFrame frame = onEdt(() ->
+                new LauncherFrame(new LauncherServices(temp.resolve("no-space.json"))));
+        AtomicReference<OperationProgressDialog> holder = new AtomicReference<>();
+        org.megamek.launcher.release.NotEnoughSpaceException noSpace =
+                new org.megamek.launcher.release.NotEnoughSpaceException(
+                        temp, 3_000_000_000L, 1_760_000_000L);
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                frame.setVisible(true);
+                OperationProgressDialog dialog = new OperationProgressDialog(
+                        frame, "Updating", "noSpaceLog", () -> {
+                        });
+                JButton repair = new JButton("Open installations");
+                repair.setName("noSpaceRepairButton");
+                dialog.addActionButton(repair);
+                dialog.setHeading("Update failed — recovery may be required");
+                dialog.showFailure(new IOException("preview failed", noSpace), null);
+                holder.set(dialog);
+                dialog.setVisible(true);
+            });
+
+            OperationProgressDialog dialog = holder.get();
+            assertEquals("Not enough disk space", findLabel(dialog, "operationPhaseLabel").getText());
+            assertEquals("Not enough disk space", dialog.getTitle());
+            String detail = findLabel(dialog, "operationProgressDetail").getText();
+            // A 1.24 GB shortfall rounds up, so freeing the amount shown is enough.
+            assertTrue(detail.contains("Free up " + OperationProgressDialog.humanSize(1_300_000_000L)
+                    + " on " + noSpace.location() + " and try again."), detail);
+            assertFalse(find(dialog, "operationViewDetailsButton").isVisible());
+            assertFalse(find(dialog, "noSpaceRepairButton").isVisible());
         } finally {
             dispose(frame);
         }

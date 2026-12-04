@@ -31,9 +31,12 @@
  * affiliated with Microsoft.
  */
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import java.util.zip.ZipFile
 import javax.inject.Inject
@@ -46,6 +49,8 @@ import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.SetProperty
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
@@ -155,6 +160,105 @@ abstract class Sha256File : DefaultTask() {
     }
 }
 
+/**
+ * Builds a single-file Flatpak bundle from a staged manifest directory with the host's
+ * flatpak-builder. The manifest's runtime and SDK must already be installed; nothing is
+ * installed into the host's Flatpak installations.
+ */
+abstract class FlatpakBundle : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val manifestDirectory: DirectoryProperty
+
+    @get:Input
+    abstract val manifestFileName: Property<String>
+
+    @get:Input
+    abstract val applicationId: Property<String>
+
+    /** Lets `flatpak install <bundle>` fetch the runtime from this remote. */
+    @get:Input
+    abstract val runtimeRepository: Property<String>
+
+    @get:Internal
+    abstract val workDirectory: DirectoryProperty
+
+    @get:OutputFile
+    abstract val bundleFile: RegularFileProperty
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    @get:Inject
+    abstract val fileSystem: FileSystemOperations
+
+    @TaskAction
+    fun build() {
+        val path = System.getenv("PATH").orEmpty().split(File.pathSeparator)
+        for (tool in listOf("flatpak", "flatpak-builder")) {
+            check(path.any { File(it, tool).canExecute() }) {
+                "$tool was not found on PATH. Install flatpak and flatpak-builder, then the " +
+                    "manifest's org.freedesktop.Platform and org.freedesktop.Sdk from Flathub."
+            }
+        }
+        val work = workDirectory.get().asFile
+        val repository = File(work, "repo")
+        val bundle = bundleFile.get().asFile
+        fileSystem.delete { delete(work, bundle) }
+        execOperations.exec {
+            executable = "flatpak-builder"
+            args(
+                "--force-clean",
+                // Runners and containers often lack FUSE; plain copies are equivalent here.
+                "--disable-rofiles-fuse",
+                "--state-dir=${File(work, "state").absolutePath}",
+                "--repo=${repository.absolutePath}",
+                File(work, "app").absolutePath,
+                manifestDirectory.get().file(manifestFileName.get()).asFile.absolutePath
+            )
+        }
+        bundle.parentFile.mkdirs()
+        execOperations.exec {
+            executable = "flatpak"
+            args(
+                "build-bundle",
+                "--runtime-repo=${runtimeRepository.get()}",
+                repository.absolutePath,
+                bundle.absolutePath,
+                applicationId.get()
+            )
+        }
+        check(bundle.isFile && bundle.length() > 0) { "flatpak did not produce ${bundle.absolutePath}." }
+    }
+}
+
+/**
+ * The source commit's date, so every build of one commit has the same AppStream release date.
+ * Falls back to SOURCE_DATE_EPOCH for sources without Git metadata, and is blank without either.
+ */
+abstract class SourceCommitDate : ValueSource<String, ValueSourceParameters.None> {
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    override fun obtain(): String {
+        val output = ByteArrayOutputStream()
+        val commitDate = try {
+            execOperations.exec {
+                commandLine("git", "log", "-1", "--format=%cs", "HEAD")
+                standardOutput = output
+                errorOutput = ByteArrayOutputStream()
+                isIgnoreExitValue = true
+            }
+            output.toString(Charsets.UTF_8).trim()
+        } catch (unavailable: Exception) {
+            ""
+        }
+        if (commitDate.isNotEmpty()) return commitDate
+        val epoch = System.getenv("SOURCE_DATE_EPOCH")?.trim()?.toLongOrNull() ?: return ""
+        return Instant.ofEpochSecond(epoch).atOffset(ZoneOffset.UTC).toLocalDate().toString()
+    }
+}
+
 abstract class LinkPortableRuntime : DefaultTask() {
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
@@ -192,7 +296,53 @@ abstract class LinkPortableRuntime : DefaultTask() {
     }
 }
 
-abstract class WindowsAppImage : DefaultTask() {
+// Windows packaging step that can Authenticode-sign what it produces through
+// Azure Artifact Signing (-PwindowsSigning=azure, see scripts/sign_launcher_windows.ps1).
+abstract class WindowsSigningTask : DefaultTask() {
+    @get:Input
+    abstract val windowsSigning: Property<Boolean>
+
+    // Endpoint, account and profile, so changing the signing identity re-signs instead
+    // of reusing outputs signed by the previous one. Empty when signing is off.
+    @get:Input
+    abstract val signingIdentity: Property<String>
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val signingScript: RegularFileProperty
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    protected fun signFiles(files: List<File>, unsignedOnly: Boolean = false) {
+        if (!windowsSigning.get()) {
+            return
+        }
+        // jpackage leaves its launcher read-only, which signtool cannot rewrite.
+        files.forEach { it.setWritable(true) }
+        execOperations.exec {
+            executable = "powershell.exe"
+            // A pwsh parent's module path makes Windows PowerShell load incompatible core modules.
+            environment.keys.removeIf { it.equals("PSModulePath", ignoreCase = true) }
+            val windows = System.getenv("SystemRoot") ?: "C:\\Windows"
+            val programs = System.getenv("ProgramFiles") ?: "C:\\Program Files"
+            environment("PSModulePath",
+                "$programs\\WindowsPowerShell\\Modules;$windows\\system32\\WindowsPowerShell\\v1.0\\Modules")
+            args(
+                "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", signingScript.get().asFile.absolutePath
+            )
+            if (unsignedOnly) {
+                args("-UnsignedOnly")
+            }
+            args(files.map { it.absolutePath })
+        }
+    }
+}
+
+// The launcher executable and its bundled runtime, built separately from the MSI
+// so the executable can be signed before WiX packages it.
+abstract class WindowsAppImage : WindowsSigningTask() {
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val inputDirectory: DirectoryProperty
@@ -213,9 +363,6 @@ abstract class WindowsAppImage : DefaultTask() {
     // jpackage writes the image into "<outputDirectory>/MegaMek Launcher".
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
-
-    @get:Inject
-    abstract val execOperations: ExecOperations
 
     @get:Inject
     abstract val fileSystemOperations: FileSystemOperations
@@ -249,6 +396,8 @@ abstract class WindowsAppImage : DefaultTask() {
                 "--description", "MegaMek Launcher graphical desktop launcher",
                 "--main-jar", mainJarFileName.get(),
                 "--main-class", "org.megamek.launcher.DesktopLauncher",
+                // Java4Shell: disable the vulnerable x86-64 Base64 intrinsic in the launcher JVM.
+                "--java-options", "-XX:-UseBASE64Intrinsics",
                 "--icon", icon.absolutePath,
                 // Games launched from the bundled JVM need modules beyond the launcher's own set.
                 "--add-modules", "ALL-MODULE-PATH",
@@ -263,10 +412,21 @@ abstract class WindowsAppImage : DefaultTask() {
         check(File(image, "runtime/bin/java.exe").isFile) {
             "The app image runtime must contain bin/java.exe for launched games."
         }
+        // Always sign the launcher, even if jpackage left a broken template signature on it.
+        val launcher = File(image, "MegaMek Launcher.exe")
+        signFiles(listOf(launcher))
+        // Runtime binaries keep their vendor signature; any without one are signed with ours,
+        // and the signing script logs how many.
+        signFiles(
+            image.walkTopDown()
+                .filter { it.isFile && it != launcher && it.extension.lowercase() in setOf("exe", "dll") }
+                .toList(),
+            unsignedOnly = true
+        )
     }
 }
 
-abstract class WindowsInstallerMsi : DefaultTask() {
+abstract class WindowsInstallerMsi : WindowsSigningTask() {
     // The "MegaMek Launcher" directory produced by WindowsAppImage.
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
@@ -286,6 +446,11 @@ abstract class WindowsInstallerMsi : DefaultTask() {
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val wixSources: DirectoryProperty
 
+    // Checks the built MSI never removes the launcher folder recursively.
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val recursiveRemovalCheck: RegularFileProperty
+
     // Checked explicitly at execution time so missing local tools get actionable errors.
     @get:Internal
     abstract val wixToolDirectory: DirectoryProperty
@@ -301,9 +466,6 @@ abstract class WindowsInstallerMsi : DefaultTask() {
 
     @get:OutputFile
     abstract val installerFile: RegularFileProperty
-
-    @get:Inject
-    abstract val execOperations: ExecOperations
 
     @get:Inject
     abstract val fileSystemOperations: FileSystemOperations
@@ -370,12 +532,23 @@ abstract class WindowsInstallerMsi : DefaultTask() {
             )
         }
         check(installer.isFile) { "WiX did not produce ${installer.absolutePath}." }
+        // Players' games may be inside the launcher folder; never ship an MSI that could
+        // delete it, nor one that lets an old launcher's uninstall do so.
+        execOperations.exec {
+            executable = "powershell.exe"
+            args(
+                "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", recursiveRemovalCheck.get().asFile.absolutePath,
+                "-Msi", installer.absolutePath
+            )
+        }
+        signFiles(listOf(installer))
     }
 }
 
 // The shipped Windows installer: a WiX Burn bundle (themed setup .exe) that
 // chains the MSI built by WindowsInstallerMsi.
-abstract class WindowsInstallerBundle : DefaultTask() {
+abstract class WindowsInstallerBundle : WindowsSigningTask() {
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val msiFile: RegularFileProperty
@@ -400,9 +573,6 @@ abstract class WindowsInstallerBundle : DefaultTask() {
 
     @get:OutputFile
     abstract val installerFile: RegularFileProperty
-
-    @get:Inject
-    abstract val execOperations: ExecOperations
 
     @get:Inject
     abstract val fileSystemOperations: FileSystemOperations
@@ -454,13 +624,33 @@ abstract class WindowsInstallerBundle : DefaultTask() {
             )
         }
         check(installer.isFile) { "WiX did not produce ${installer.absolutePath}." }
+        if (windowsSigning.get()) {
+            // The bundle runs its embedded engine copy after extracting it, so the engine is
+            // signed on its own first; reattaching then fixes up the bundle's offsets, and
+            // the bundle is signed last.
+            val engine = File(intermediate, "engine.exe")
+            fun wixExec(vararg arguments: String) {
+                execOperations.exec {
+                    executable = "dotnet"
+                    args(wixDll.absolutePath)
+                    args(arguments.toList())
+                }
+            }
+            wixExec("burn", "detach", "-acceptEula", "wix7", installer.absolutePath,
+                "-engine", engine.absolutePath)
+            check(engine.isFile) { "WiX did not detach the Burn engine to ${engine.absolutePath}." }
+            signFiles(listOf(engine))
+            wixExec("burn", "reattach", "-acceptEula", "wix7", installer.absolutePath,
+                "-engine", engine.absolutePath, "-o", installer.absolutePath)
+            signFiles(listOf(installer))
+        }
     }
 }
 
 // Builds the MSI's install-folder check custom action (C# via WiX 7 DTF). It runs
-// before anything changes and rejects folders uninstall could not safely delete.
+// before anything changes and rejects folders the installer must not own.
 // Uses the .NET Framework 4 csc.exe built into Windows, so no .NET SDK is needed.
-abstract class WindowsInstallerFolderCheck : DefaultTask() {
+abstract class WindowsInstallerFolderCheck : WindowsSigningTask() {
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val sourceDirectory: DirectoryProperty
@@ -473,9 +663,6 @@ abstract class WindowsInstallerFolderCheck : DefaultTask() {
 
     @get:Internal
     abstract val intermediateDirectory: DirectoryProperty
-
-    @get:Inject
-    abstract val execOperations: ExecOperations
 
     @TaskAction
     fun buildCustomAction() {
@@ -523,6 +710,8 @@ abstract class WindowsInstallerFolderCheck : DefaultTask() {
             )
         }
         check(packed.isFile) { "MakeSfxCA did not produce ${packed.absolutePath}." }
+        // Windows Installer extracts and runs this DLL during installation.
+        signFiles(listOf(packed))
     }
 }
 
@@ -617,6 +806,8 @@ abstract class NativeInstaller : DefaultTask() {
                 "--description", "MegaMek Launcher graphical desktop launcher",
                 "--main-jar", mainJarFileName.get(),
                 "--main-class", "org.megamek.launcher.DesktopLauncher",
+                // Java4Shell: disable the vulnerable x86-64 Base64 intrinsic in the launcher JVM.
+                "--java-options", "-XX:-UseBASE64Intrinsics",
                 "--runtime-image", runtime.absolutePath)
             if (type == "pkg") {
                 args("--mac-package-identifier", "org.megamek.launcher",
@@ -802,7 +993,7 @@ plugins {
 }
 
 group = "org.megamek.launcher"
-version = "0.14.39"
+version = "0.15.0"
 
 repositories {
     mavenCentral()
@@ -960,6 +1151,8 @@ launch4j {
     restartOnCrash.set(false)
     requires64Bit.set(true)
     jreMinVersion.set("21")
+    // Java4Shell: disable the vulnerable x86-64 Base64 intrinsic in the launcher JVM.
+    jvmOptions.set(setOf("-XX:-UseBASE64Intrinsics"))
     // Borrowed from the MegaMek project icon until a dedicated launcher icon
     // exists; MegaMek is the recognizable "face" of the project.
     icon.set(file("src/distribution/windows/icon.ico").absolutePath)
@@ -1002,6 +1195,7 @@ val createPortableExe = tasks.register<Launch4jLibraryTask>("createPortableExe")
     requires64Bit.set(true)
     jreMinVersion.set("21")
     bundledJrePath.set("runtime")
+    jvmOptions.set(setOf("-XX:-UseBASE64Intrinsics"))
     icon.set(file("src/distribution/windows/icon.ico").absolutePath)
     manifest.set(file("src/distribution/windows/launcher.manifest").absolutePath)
     productName.set("MegaMek Launcher")
@@ -1179,6 +1373,8 @@ val nativePlatform = when {
         System.getProperty("os.arch") in setOf("amd64", "x86_64") -> "windows-x64"
     OperatingSystem.current().isLinux &&
         System.getProperty("os.arch") in setOf("amd64", "x86_64") -> "linux-x64"
+    // Flathub also builds for aarch64; no release package is made for this host.
+    OperatingSystem.current().isLinux && System.getProperty("os.arch") == "aarch64" -> "linux-arm64"
     OperatingSystem.current().isMacOsX && System.getProperty("os.arch") == "aarch64" ->
         "macos-apple-silicon"
     OperatingSystem.current().isMacOsX &&
@@ -1188,10 +1384,33 @@ val nativePlatform = when {
 }
 val javaHome = extensions.getByType(JavaToolchainService::class.java)
     .launcherFor(java.toolchain).map { it.metadata.installationPath.asFile }
+// Java4Shell: Java before 21.0.13.1 has the vulnerable x86-64 Base64 intrinsic, and hosted
+// runners preinstall older Temurin builds, so packaging refuses to bundle a stale toolchain.
+val verifyBundledJava = tasks.register("verifyBundledJava") {
+    group = "distribution"
+    description = "Fails if the Java toolchain bundled into the launcher predates 21.0.13.1."
+    val minimum = listOf(21, 0, 13, 1)
+    val releaseFile = javaHome.map { File(it, "release") }
+    doLast {
+        val release = releaseFile.get()
+        val version = release.readLines().firstOrNull { it.startsWith("JAVA_VERSION=") }
+            ?.substringAfter('=')?.trim('"')
+            ?: error("The Java toolchain release file has no JAVA_VERSION: $release")
+        val parts = (version.split('.').map { it.toIntOrNull() ?: 0 } + List(4) { 0 }).take(4)
+        val older = parts.zip(minimum).firstOrNull { (have, need) -> have != need }
+            ?.let { (have, need) -> have < need } ?: false
+        check(!older) {
+            "The Java toolchain is $version; bundling requires Java ${minimum.joinToString(".")} " +
+                "or newer (Java4Shell). Install a newer Temurin 21."
+        }
+    }
+}
+
 val nativeRuntimeDirectory = layout.buildDirectory.dir("packaging/native-runtime")
 val linkPortableRuntime = tasks.register<LinkPortableRuntime>("linkPortableRuntime") {
     group = "distribution"
     description = "Links a complete host-native Java 21 runtime including bin/java and legal notices."
+    dependsOn(verifyBundledJava)
     modules.set(layout.dir(javaHome.map { File(it, "jmods") }))
     jlink.set(layout.file(javaHome.map {
         File(it, "bin/jlink${if (OperatingSystem.current().isWindows) ".exe" else ""}")
@@ -1255,6 +1474,10 @@ val stagePortableArchive = tasks.register<Sync>("stagePortableArchive") {
             (runtimePath.startsWith("bin/") ||
                 runtimePath == "lib/jspawnhelper" || runtimePath == "lib/jexec")) {
             permissions { unix("rwxr-xr-x") }
+        } else {
+            // jlink's legal notices are read-only; a read-only staged copy makes the next
+            // Sync fail with "Permission denied". The archive sets its own entry modes.
+            permissions { user { write = true } }
         }
     }
 }
@@ -1310,6 +1533,131 @@ tasks.register<Test>("verifyPortableArchive") {
 }
 
 // ---------------------------------------------------------------------------
+// Flatpak bundle: repackages the Linux x64 portable archive, whose
+// bundled Java runs the launcher and its games. It is a release asset, but never
+// part of `build`.
+// ---------------------------------------------------------------------------
+if (nativePlatform == "linux-x64") {
+    val flatpakApplicationId = "org.megamek.launcher"
+    val flatpakManifestDirectory = layout.buildDirectory.dir("packaging/flatpak/manifest")
+    // The source commit's date, so every build of one commit has the same AppStream release
+    // date. Blank outside a Git checkout; staging then stops with a clear message.
+    val flatpakReleaseDate = try {
+        providers.exec {
+            commandLine("git", "log", "-1", "--format=%cs", "HEAD")
+            isIgnoreExitValue = true
+        }.standardOutput.asText.get().trim()
+    } catch (unavailable: Exception) {
+        ""
+    }
+    // Resolved now: the filesMatching action runs at execution time, where the
+    // configuration cache forbids reaching back into the build script or project.
+    val flatpakTokens = mapOf(
+        "VERSION" to project.version.toString(),
+        "PORTABLE_ARCHIVE" to portableArchiveFileName,
+        "RELEASE_DATE" to flatpakReleaseDate
+    )
+    val stageFlatpakManifest = tasks.register<Sync>("stageFlatpakManifest") {
+        group = "distribution"
+        description = "Stages the Flatpak manifest, metadata, icon and portable archive."
+        into(flatpakManifestDirectory)
+        inputs.properties(flatpakTokens)
+        doFirst {
+            check(Regex("\\d{4}-\\d{2}-\\d{2}").matches(flatpakReleaseDate)) {
+                "The Flatpak release date comes from the source commit; build from a Git checkout."
+            }
+        }
+        from("flatpak") {
+            filesMatching(listOf("*.yml", "*.xml")) {
+                filter<ReplaceTokens>("tokens" to flatpakTokens)
+            }
+        }
+        from("src/main/resources/org/megamek/launcher/gui/icons/launcher-256.png") {
+            rename { "$flatpakApplicationId.png" }
+        }
+        from(portableArchive.flatMap { it.archiveFile })
+    }
+
+    val flatpakBundleFileName = "MegaMek-Launcher-${project.version}-$nativePlatform.flatpak"
+    val flatpakBundle = tasks.register<FlatpakBundle>("flatpakBundle") {
+        group = "distribution"
+        description = "Builds the single-file Flatpak bundle with flatpak-builder."
+        dependsOn(stageFlatpakManifest)
+        manifestDirectory.set(flatpakManifestDirectory)
+        manifestFileName.set("$flatpakApplicationId.yml")
+        applicationId.set(flatpakApplicationId)
+        runtimeRepository.set("https://dl.flathub.org/repo/flathub.flatpakrepo")
+        workDirectory.set(layout.buildDirectory.dir("packaging/flatpak/work"))
+        bundleFile.set(distributionsDirectory.map { it.file(flatpakBundleFileName) })
+        outputs.cacheIf { false }
+    }
+    val flatpakBundleChecksum = tasks.register<Sha256File>("flatpakBundleChecksum") {
+        group = "distribution"
+        dependsOn(flatpakBundle)
+        archiveFile.set(flatpakBundle.flatMap { it.bundleFile })
+        checksumFile.set(distributionsDirectory.map { it.file("$flatpakBundleFileName.sha256") })
+    }
+    tasks.register("buildFlatpakBundle") {
+        group = "distribution"
+        description = "Builds the Flatpak bundle and its SHA-256 file."
+        dependsOn(flatpakBundleChecksum)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flathub: the org.megamek.MegaMek manifest builds the launcher from source with the
+// OpenJDK 21 SDK extension, then copies this /app layout into place. Never part of `build`.
+// ---------------------------------------------------------------------------
+tasks.register<Sync>("stageFlathub") {
+    group = "distribution"
+    description = "Stages the /app layout that the Flathub manifest installs."
+    dependsOn(stageCommonPayload)
+    into(layout.buildDirectory.dir("packaging/flathub/app"))
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+    val applicationId = "org.megamek.MegaMek"
+    val version = project.version.toString()
+    val releaseDate = providers.of(SourceCommitDate::class) {}
+    inputs.property("version", version)
+    inputs.property("releaseDate", releaseDate)
+    doFirst {
+        check(Regex("\\d{4}-\\d{2}-\\d{2}").matches(releaseDate.get())) {
+            "The Flathub release date comes from the source commit; build from a Git checkout " +
+                "or set SOURCE_DATE_EPOCH."
+        }
+    }
+    val lf = mapOf("eol" to FixCrLfFilter.CrLf.newInstance("lf"), "fixlast" to true)
+    from(commonPayloadDirectory.map { it.dir("lib") }) {
+        into("lib/mm-launcher")
+    }
+    from("flathub/mm-launcher") {
+        into("bin")
+        filter<FixCrLfFilter>(lf)
+    }
+    from("flathub/$applicationId.desktop") {
+        into("share/applications")
+        filter<FixCrLfFilter>(lf)
+    }
+    from("flathub/$applicationId.metainfo.xml") {
+        into("share/metainfo")
+        filter { line -> line.replace("@VERSION@", version).replace("@RELEASE_DATE@", releaseDate.get()) }
+        filter<FixCrLfFilter>(lf)
+    }
+    for (size in listOf(16, 32, 48, 64, 128, 256)) {
+        from("src/main/resources/org/megamek/launcher/gui/icons/launcher-$size.png") {
+            into("share/icons/hicolor/${size}x$size/apps")
+            rename { "$applicationId.png" }
+        }
+    }
+    from(commonPayloadDirectory) {
+        include("LICENSE.code", "THIRD-PARTY-NOTICES.txt", "third-party-licenses/**")
+        into("share/licenses/$applicationId")
+    }
+    filesMatching("bin/mm-launcher") {
+        permissions { unix("rwxr-xr-x") }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Windows installer: jpackage app image -> WiX 7 MSI -> WiX 7 Burn setup .exe
 // (themed like the launcher). Preserve the existing per-user upgrade identity
 // and unattended self-update behavior independently of other packages.
@@ -1353,17 +1701,34 @@ val macInstallerAppVersion = windowsInstallerAppVersion.split(".").let { compone
 val windowsInstallerIcon = layout.projectDirectory.file("src/distribution/windows/icon.ico")
 val windowsAppImageDirectory = layout.buildDirectory.dir("packaging/windows-installer/app-image")
 
+// -PwindowsSigning=azure signs the launcher executable, the installer custom action, the
+// MSI and the setup .exe (engine and bundle) through Azure Artifact Signing; see the
+// "Windows signing" section of README.md.
+val windowsSigningEnabled = providers.gradleProperty("windowsSigning").map {
+    check(it == "azure") { "windowsSigning must be 'azure' when set, not '$it'." }
+    true
+}.orElse(false)
+val windowsSigningIdentity = listOf("AZURE_SIGNING_ENDPOINT", "AZURE_SIGNING_ACCOUNT", "AZURE_SIGNING_PROFILE")
+    .map { name -> providers.environmentVariable(name).map { it.trim() }.orElse("") }
+    .reduce { left, right -> left.zip(right) { a, b -> "$a|$b" } }
+tasks.withType<WindowsSigningTask>().configureEach {
+    windowsSigning.set(windowsSigningEnabled)
+    signingIdentity.set(windowsSigningEnabled.flatMap { enabled ->
+        if (enabled) windowsSigningIdentity else providers.provider { "" }
+    })
+    signingScript.set(layout.projectDirectory.file("scripts/sign_launcher_windows.ps1"))
+}
+
+val windowsJpackage = project.extensions
+    .getByType(JavaToolchainService::class.java)
+    .launcherFor(java.toolchain)
+    .map { File(it.executablePath.asFile.parentFile, "jpackage.exe") }
+
 val windowsAppImage = tasks.register<WindowsAppImage>("windowsAppImage") {
     group = "distribution"
-    description = "Builds the Windows app image (launcher exe + bundled Java runtime) via jpackage."
-    dependsOn(stageWindowsInstallerInput)
-
-    val toolchainLauncher = project.extensions
-        .getByType(JavaToolchainService::class.java)
-        .launcherFor(java.toolchain)
-    jpackageExecutable.set(layout.file(toolchainLauncher.map {
-        File(it.executablePath.asFile.parentFile, "jpackage.exe")
-    }))
+    description = "Builds the Windows launcher app image with a bundled Java runtime via jpackage."
+    dependsOn(stageWindowsInstallerInput, verifyBundledJava)
+    jpackageExecutable.set(layout.file(windowsJpackage))
     mainJarFileName.set(tasks.named<Jar>("jar").flatMap { it.archiveFileName })
     inputDirectory.set(windowsInstallerInputDirectory)
     appVersion.set(windowsInstallerAppVersion)
@@ -1389,16 +1754,17 @@ val windowsInstallerFolderCheck = tasks.register<WindowsInstallerFolderCheck>("w
 val windowsInstallerMsi = tasks.register<WindowsInstallerMsi>("windowsInstallerMsi") {
     group = "distribution"
     description = "Builds the per-user Windows MSI (chained by the setup bundle) with WiX 7."
-    dependsOn(windowsAppImage)
 
     wixToolDirectory.set(layout.projectDirectory.dir(".tools/wix7"))
-    appImageDirectory.set(windowsAppImageDirectory.map { it.dir("MegaMek Launcher") })
+    appImageDirectory.set(windowsAppImage.flatMap { it.outputDirectory.dir("MegaMek Launcher") })
     installerFile.set(layout.buildDirectory.file("packaging/windows-installer/msi/MegaMekLauncher.msi"))
     intermediateDirectory.set(layout.buildDirectory.dir("tmp/windowsInstallerMsi/wix"))
     appVersion.set(windowsInstallerAppVersion)
     upgradeCode.set(windowsInstallerUpgradeCode)
     iconFile.set(windowsInstallerIcon)
     folderCheckFile.set(windowsInstallerFolderCheck.flatMap { it.customActionFile })
+    recursiveRemovalCheck.set(
+        layout.projectDirectory.file("src/distribution/windows/check-recursive-folder-removal.ps1"))
     wixSources.set(layout.projectDirectory.dir("src/distribution/windows/msi"))
     outputs.cacheIf { false }
 }
@@ -1426,11 +1792,11 @@ val windowsInstallerChecksum = tasks.register<Sha256File>("windowsInstallerCheck
     )
 }
 
-// Transition asset: launchers up to 0.14.32 only self-update from a release's
-// windows-x64.msi, so each release also publishes the exact MSI the setup chains.
-// Installing it directly upgrades their jpackage MSI in place; their next update
-// then uses the setup .exe, which takes the product over. Drop this once those
-// versions are no longer in use.
+// Transition asset: launchers before the WiX 7 setup .exe (up to 0.14.44) only
+// self-update from a release's windows-x64.msi, so each release also publishes the
+// exact MSI the setup chains. Installing it directly upgrades their jpackage MSI in
+// place; their next update then uses the setup .exe, which takes the product over.
+// Drop this once those versions are no longer in use.
 val windowsTransitionMsiFileName = "MegaMek-Launcher-${project.version}-windows-x64.msi"
 val windowsTransitionMsi = tasks.register<CopySingleFile>("windowsTransitionMsi") {
     group = "distribution"

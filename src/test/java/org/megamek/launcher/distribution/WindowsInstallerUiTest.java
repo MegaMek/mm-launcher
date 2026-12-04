@@ -317,11 +317,71 @@ class WindowsInstallerUiTest {
         assertEquals("LAUNCHER_DESKTOP_SHORTCUT", desktop.getAttribute("Condition"));
         assertEquals("MegaMek Launcher.exe", find(doc, "File", "LauncherExe").getAttribute("Name"),
                 "A bind-path Source would otherwise leak into the MSI file name");
-        Element cleanup = find(doc, "Component", "InstallDirCleanup");
-        assertEquals("INSTALLDIR", cleanup.getAttribute("Directory"));
-        assertEquals(1, cleanup.getElementsByTagNameNS(
+        Element record = find(doc, "Component", "InstallDirRecord");
+        assertEquals("INSTALLDIR", record.getAttribute("Directory"));
+        assertEquals(0, doc.getElementsByTagNameNS(
                 "http://wixtoolset.org/schemas/v4/wxs/util", "RemoveFolderEx").getLength(),
-                "Uninstall must remove files the runtime created under INSTALLDIR");
+                "Players may keep games in the launcher folder; never remove it recursively");
+    }
+
+    @Test
+    void upgradesNeverDeleteTheLauncherFolderRecursively() throws Exception {
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        factory.setNamespaceAware(true);
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        Document doc = factory.newDocumentBuilder()
+                .parse(RESOURCES.resolve("MegaMekLauncher.wxs").toFile());
+        Element disable = find(doc, "CustomAction", "DisableOldRecursiveRemoval");
+        // Native: a DTF action cannot unpack itself in the execute sequence's action server.
+        assertEquals("Wix4UtilCA_$(sys.BUILDARCHSHORT)", disable.getAttribute("BinaryRef"));
+        assertEquals("WixQuietExec", disable.getAttribute("DllEntry"));
+        assertEquals("immediate", disable.getAttribute("Execute"),
+                "It must change the registry before the old uninstall reads it");
+        assertEquals("check", disable.getAttribute("Return"),
+                "If the values can't be removed, setup must stop before the old uninstall runs");
+        Element command = find(doc, "SetProperty", "WixQuietExecCmdLine");
+        assertEquals("SetDisableOldRecursiveRemovalCommand", command.getAttribute("Action"));
+        assertEquals("DisableOldRecursiveRemoval", command.getAttribute("Before"));
+        assertEquals("execute", command.getAttribute("Sequence"));
+        assertEquals("NOT REMOVE", command.getAttribute("Condition"));
+        String value = command.getAttribute("Value");
+        assertTrue(value.startsWith("\"[System64Folder]WindowsPowerShell\\v1.0\\powershell.exe\""));
+        assertTrue(value.contains("$p='HKCU:\\Software\\MegaMek\\MegaMek Launcher';"
+                        + "$t=Test-Path $p;"),
+                "jpackage recorded INSTALLDIR in RM_RF* values under per-version HKCU keys; "
+                        + "a wildcard Test-Path would treat an unlistable key as missing");
+        assertTrue(value.contains("rp $p\\* RM_RF* -EA Stop"));
+        assertTrue(value.contains("exit ($t -and ((gci $p -EA Stop).Property -like 'RM_RF*'))"),
+                "Setup must list the version keys and verify that no value remains");
+        String powershell = value.substring(value.indexOf("-Command"));
+        assertFalse(powershell.matches(".*[\\[\\]{}].*"),
+                "MSI formatting would rewrite [ ] and { } in the command");
+        assertTrue(value.length() <= 255, "MSI CustomAction targets are limited to 255 characters");
+
+        var customs = doc.getElementsByTagNameNS(WIX, "Custom");
+        int scheduled = 0;
+        for (int i = 0; i < customs.getLength(); i++) {
+            Element action = (Element) customs.item(i);
+            if (action.getAttribute("Action").equals("DisableOldRecursiveRemoval")) {
+                assertEquals("InstallExecuteSequence", ((Element) action.getParentNode()).getLocalName());
+                assertEquals("NOT REMOVE", action.getAttribute("Condition"));
+                assertEquals("RemoveExistingProducts", action.getAttribute("Before"));
+                scheduled++;
+            }
+        }
+        assertEquals(1, scheduled);
+
+        String build = Files.readString(Path.of("build.gradle.kts"));
+        String script = "src/distribution/windows/check-recursive-folder-removal.ps1";
+        assertTrue(build.contains(script), "The MSI build must check the built MSI");
+        int msiTask = build.indexOf("abstract class WindowsInstallerMsi");
+        int check = build.indexOf("recursiveRemovalCheck.get()", msiTask);
+        int sign = build.indexOf("signFiles(listOf(installer))", msiTask);
+        assertTrue(msiTask >= 0 && check > msiTask && sign > check, "Check the MSI before signing it");
+        String checker = Files.readString(Path.of(script));
+        assertTrue(checker.contains("'WixRemoveFolderEx', 'Wix4RemoveFolderEx'"));
+        assertTrue(checker.contains("Get-ActionSequence 'DisableOldRecursiveRemoval'"));
+        assertTrue(checker.contains("-band 0x40"));
     }
 
     @Test

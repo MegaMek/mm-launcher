@@ -36,6 +36,7 @@ package org.megamek.launcher.onboarding;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.megamek.launcher.launch.ApplicationLauncher;
+import org.megamek.launcher.launch.GameCrash;
 import org.megamek.launcher.launch.JavaRuntime;
 import org.megamek.launcher.launch.LaunchOptions;
 import org.megamek.launcher.launch.LaunchSignals;
@@ -101,6 +102,66 @@ class OnboardingTest {
         Product megamek = result.products().stream()
                 .filter(product -> product.key().equals("megamek")).findFirst().orElseThrow();
         assertEquals(VersionIdentity.fromExact("v0.51.00.2"), VersionIdentity.fromExact(megamek.build()));
+    }
+
+    @Test
+    void rootTimesThatSettleLateAreInspectedAgain() throws Exception {
+        Path root = suite("settling", true);
+        java.util.ArrayDeque<Inspection.RootIdentity> reads = new java.util.ArrayDeque<>(List.of(
+                new Inspection.RootIdentity(null, 1, 10), new Inspection.RootIdentity(null, 1, 20),
+                new Inspection.RootIdentity(null, 1, 20), new Inspection.RootIdentity(null, 1, 20)));
+        List<Long> pauses = new java.util.ArrayList<>();
+
+        Inspection result = new InstallationInspector(ignored -> reads.remove(), pauses::add)
+                .inspect(root);
+
+        assertEquals(new Inspection.RootIdentity(null, 1, 20), result.rootIdentity());
+        assertEquals(List.of(1_000L), pauses);
+        assertTrue(reads.isEmpty());
+    }
+
+    @Test
+    void rootThatKeepsChangingFailsAndNamesTheChangedTime() throws Exception {
+        Path root = suite("changing", true);
+        long[] modified = {0};
+        List<Long> pauses = new java.util.ArrayList<>();
+        InstallationInspector inspector = new InstallationInspector(
+                ignored -> new Inspection.RootIdentity(null, 1, ++modified[0]), pauses::add);
+
+        IOException error = assertThrows(IOException.class, () -> inspector.inspect(root));
+
+        assertEquals("application root changed during static inspection (modified 5 -> 6)",
+                error.getMessage());
+        assertEquals(List.of(1_000L, 2_000L), pauses);
+    }
+
+    @Test
+    void folderSwappedDuringInspectionFailsWithoutRetrying() throws Exception {
+        Path root = suite("swapped", true);
+        java.util.ArrayDeque<Inspection.RootIdentity> reads = new java.util.ArrayDeque<>(List.of(
+                new Inspection.RootIdentity("a", 1, 10), new Inspection.RootIdentity("b", 1, 10)));
+        List<Long> pauses = new java.util.ArrayList<>();
+
+        IOException error = assertThrows(IOException.class, () ->
+                new InstallationInspector(ignored -> reads.remove(), pauses::add).inspect(root));
+
+        assertEquals("application root changed during static inspection (file key)",
+                error.getMessage());
+        assertTrue(pauses.isEmpty());
+    }
+
+    @Test
+    void folderSwappedWhileWaitingToRetryFails() throws Exception {
+        Path root = suite("swapped-waiting", true);
+        java.util.ArrayDeque<Inspection.RootIdentity> reads = new java.util.ArrayDeque<>(List.of(
+                new Inspection.RootIdentity("a", 1, 10), new Inspection.RootIdentity("a", 1, 20),
+                new Inspection.RootIdentity("b", 1, 20), new Inspection.RootIdentity("b", 1, 20)));
+
+        IOException error = assertThrows(IOException.class, () ->
+                new InstallationInspector(ignored -> reads.remove(), millis -> { }).inspect(root));
+
+        assertEquals("application root changed during static inspection (file key)",
+                error.getMessage());
     }
 
     @Test
@@ -247,6 +308,42 @@ class OnboardingTest {
     }
 
     @Test
+    void launchNamesItsOwnCrashLogBeforeTheClassPath() throws Exception {
+        Path root = suite("tagged", true, true);
+        Path java = Files.writeString(Files.createDirectories(temp.resolve("tagged-jdk")).resolve("java.exe"), "fixture").toRealPath();
+        InstallationRecord record = record(root);
+        SignallingRunner runner = new SignallingRunner(true);
+        ApplicationLauncher launcher = new ApplicationLauncher(runner,
+                new RootCoordinator(temp.resolve("coordination")),
+                new LaunchSignals(temp.resolve("signals")));
+        JavaRuntime.CurrentJava gameJava = new JavaRuntime(runner).validateExternal(java, root);
+        String tag = GameCrash.newLaunchTag();
+
+        assertEquals(0, launcher.launch(record, "megamek", gameJava, LaunchOptions.builtIn(),
+                runner.ready::countDown, tag));
+
+        List<String> launched = runner.command;
+        int classPath = launched.indexOf("-cp");
+        assertTrue(launched.subList(0, classPath).contains(GameCrash.errorFileArgument(
+                        GameCrash.crashLogFile(Path.of(record.canonicalRoot()), tag))),
+                "Java options go before the class path, after the player's own");
+        assertTrue(launched.subList(0, classPath).stream()
+                .anyMatch(value -> value.contains(LaunchSignals.READY_FILE_PROPERTY)));
+        assertEquals("megamek.MegaMek", launched.getLast());
+        assertFalse(launcher.command(record, "megamek", gameJava).stream()
+                        .anyMatch(value -> value.startsWith("-XX:ErrorFile=")),
+                "copied launch commands never carry a launch's crash log");
+
+        LaunchOptions own = new LaunchOptions(null, null, null, null,
+                "-XX:ErrorFile=C:/crashes/mine.log", null).over(LaunchOptions.builtIn());
+        assertEquals(0, launcher.launch(record, "megamek", gameJava, own,
+                runner.ready::countDown, GameCrash.newLaunchTag()));
+        assertEquals(List.of("-XX:ErrorFile=C:/crashes/mine.log"), runner.command.stream()
+                        .filter(value -> value.startsWith("-XX:ErrorFile=")).toList(),
+                "a crash log file the player chose is left alone");
+    }
+
+    @Test
     void launchReportsAnApplicationWithoutReadinessAsReadyOnceStarted() throws Exception {
         Path root = suite("plain", true);
         Path java = Files.writeString(Files.createDirectories(temp.resolve("plain-jdk")).resolve("java.exe"), "fixture").toRealPath();
@@ -382,6 +479,7 @@ class OnboardingTest {
         final CountDownLatch ready = new CountDownLatch(1);
         private final boolean writeReady;
         volatile Path readyFile;
+        volatile List<String> command;
 
         SignallingRunner(boolean writeReady) {
             this.writeReady = writeReady;
@@ -397,6 +495,7 @@ class OnboardingTest {
         public Result runTracked(List<String> command, Path workingDirectory, Duration timeout,
                                  boolean inheritIo, Consumer<ProcessIdentity> started)
                 throws IOException, InterruptedException {
+            this.command = command;
             String prefix = "-D" + LaunchSignals.READY_FILE_PROPERTY + "=";
             readyFile = command.stream().filter(value -> value.startsWith(prefix))
                     .map(value -> Path.of(value.substring(prefix.length()))).findFirst().orElse(null);

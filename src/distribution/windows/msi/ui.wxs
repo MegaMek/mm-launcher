@@ -60,7 +60,7 @@
     <!-- Built by the windowsInstallerFolderCheck Gradle task (WiX 7 DTF, C#).
          Turns LAUNCHER_INSTALL_FOLDER into INSTALLDIR (always a dedicated
          "MegaMek Launcher" folder) or fails setup before anything changes when
-         uninstall could not safely delete that folder. -->
+         the folder is unsafe for the installer to own. -->
     <Binary Id="LauncherFolderCA" SourceFile="$(LauncherFolderCheck)"/>
     <CustomAction Id="ResolveInstallFolder" BinaryRef="LauncherFolderCA"
                   DllEntry="ResolveInstallFolder" Execute="immediate" Return="check"/>

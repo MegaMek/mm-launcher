@@ -31,6 +31,12 @@
 #
 
 .gradle/
+.idea/
 bin/
 build/
 .tools/
+*.flatpak
+# flatpak-builder cache when the manifest is built by hand from the repository root
+.flatpak-builder/
+# Maven artifacts downloaded from flathub/gradle-sources.json for an offline build
+offline-repository/

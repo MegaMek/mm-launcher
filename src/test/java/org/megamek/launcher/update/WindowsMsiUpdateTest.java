@@ -301,7 +301,7 @@ class WindowsMsiUpdateTest {
         String script = LauncherSelfUpdate.handoffScript(
                 setup, "0.1.1", "a".repeat(64), Path.of("C:\\Users\\Example User\\result.txt"), 12345);
         // Path joins with the host separator, so derive the expected text from it.
-        assertTrue(script.contains("-FilePath '" + setup + "'"),
+        assertTrue(script.contains("$start.FileName='" + setup + "';"),
                 "the staged setup .exe itself runs the update");
         assertFalse(script.contains("msiexec"));
         assertFalse(script.contains("'\\\"'"));
@@ -317,6 +317,27 @@ class WindowsMsiUpdateTest {
                 < script.lastIndexOf("Start-Process -FilePath"));
         assertTrue(script.contains("'/passive'"));
         assertFalse(script.contains("'/qn'"));
+        assertTrue(script.contains("$start.UseShellExecute=$false"));
+        assertFalse(script.contains("-Wait -PassThru"), "Start-Process can lose the installer exit code");
+        assertTrue(script.indexOf("$p.WaitForExit()") < script.indexOf("$installerExited=$true"));
+        assertTrue(script.contains("staged setup kept"));
+        assertTrue(script.indexOf("Test-InstallerBusy) {") < script.indexOf("[IO.File]::Delete($msi)"));
+        assertTrue(script.contains("'Global\\_MSIExecute'") && script.contains("$m.WaitOne(0)"),
+                "installer activity is mutex ownership, not existence");
+        assertTrue(script.indexOf("IsNullOrEmpty($outcome)") < script.indexOf("[IO.File]::Replace"));
+    }
+
+    @Test void emptyResultFromAnOlderHelperIsAFailureThatDoesNotBlockRetry() throws Exception {
+        Path path = report("");
+        var result = LauncherSelfUpdate.consumeReport(path, "0.1.0",
+                () -> fail("an unknown result must not verify MSI"), (file, pid, started) -> fail("not pending"));
+        assertFalse(result.installed());
+        assertEquals(LauncherSelfUpdate.ReportState.FAILED, result.state());
+        assertTrue(result.message().contains("did not record a Windows Installer result"), result.message());
+        assertTrue(result.message().contains("0.1.0"));
+        assertTrue(result.message().contains(LauncherSelfUpdate.installerLog(path).toString()));
+        assertFalse(Files.exists(path));
+        assertNull(LauncherSelfUpdate.consumeReport(path, "0.1.0", () -> {}));
     }
 
     @Test void cleanupAndRebootCompletionReportsKeepTheirExactTargetVersion() throws Exception {

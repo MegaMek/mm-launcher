@@ -90,7 +90,9 @@ prepare-install/Apply/recover/cleanup/final phases; control flow never parses pr
 The prepared handle's await-consent boundary is internal in the GUI because consent was already
 given before package transfer.
 Prepared GUI cancellation remains available while refreshing metadata, re-hashing the retained
-archive, re-extracting, rebuilding ownership, and replanning. The atomic cutoff runs before
+archive, re-extracting, rebuilding ownership, and replanning. The inspection copy is removed before
+re-extracting, so only one unpacked copy exists at a time. Cleanup stops at any link or junction
+before entering it, so nothing outside the launcher's own folders is deleted. The atomic cutoff runs before
 `transact` and therefore before `.mm-launcher-update`, `pending.json`, a transaction UUID, or a
 journal can be created. If cancellation wins, Apply has no root/registry/current-state publication
 and the prepared handle performs exact non-cancellable cleanup. If transaction entry wins, the
@@ -205,7 +207,9 @@ their backup is verified. Each result hash is checked. Missing parents are creat
 allowlisted operations and recorded for conservative empty-only rollback cleanup.
 
 Commit order is installed runtime validation, atomic current-provenance publication, locked atomic
-registry build/product refresh, committed journal, then exact owned cleanup. Registry refresh
+registry build/product refresh, committed journal, then exact owned cleanup. Cleanup deletes the
+journal last, so a cleanup that fails partway (for example on a locked backup) is finished by
+recovery. Registry refresh
 compares the selected identity/layout and preserves default selection, UUID, name, root, pin,
 registration time, and every unrelated record. A concurrent unrelated launcher Java/name/default
 change is retained; a removed/rebound or unexpectedly relaid-out selected record fails.
@@ -238,6 +242,18 @@ automatically only when its child is dead or its PID is demonstrably reused. A v
 `RUNNING` child is refused even with acknowledgement. Unreadable/unknown markers likewise require
 the explicit close-all acknowledgement. `unblock-launch` only checks/clears eligible coordination
 state and never terminates anything.
+
+Each Flatpak run has its own process-ID namespace, so a recorded PID is meaningless to another run or to a
+launcher outside Flatpak. A game started in Flatpak is therefore run through `flock --no-fork`, which
+holds `<launch id>.alive` beside the ledger until the game ends. Without `flock` the launch is refused.
+The root gate is kept until the game holds its lock or has ended, and only then is it published as
+`RUNNING`, so a free lock on a `RUNNING` entry means the game has ended. Every launcher tests that lock rather than
+the PID: a held lock blocks mutation even with acknowledgement, and so does one that cannot be tested,
+in either phase. Inside Flatpak, an entry without a lock was started outside it and blocks mutation until
+the launcher that started it clears it. A restart of the computer clears either kind. None of these
+`RUNNING` entries block launches; an interrupted `STARTING` entry still does unless its lock is held. If a
+launcher dies between starting a game and confirming its lock, close-all acknowledgement clears the
+`STARTING` entry, as it does outside Flatpak. Launcher versions before this rule treat Flatpak entries as dead.
 
 Users must close **all** MegaMek, MekHQ, and MegaMekLab applications before Apply/recovery,
 including manually started instances. Coordination prevents cooperating current launcher
