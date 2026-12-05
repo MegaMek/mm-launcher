@@ -355,12 +355,18 @@ jobs:
                 throw 'Silent MSI execute sequence must never launch the application.'
               }
               # A failed update must roll back to the previous launcher instead of deleting it.
-              $view = $database.OpenView("SELECT ``Action``, ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='InstallInitialize' OR ``Action``='RemoveExistingProducts'")
+              # Only the immediate actions that defuse the old recursive removal may run between
+              # InstallInitialize and RemoveExistingProducts.
+              $view = $database.OpenView("SELECT ``Action``, ``Sequence`` FROM ``InstallExecuteSequence``")
               [void]$view.Execute()
               $sequence = @{}
               while ($record = $view.Fetch()) { $sequence[$record.StringData(1)] = $record.IntegerData(2) }
               [void]$view.Close()
-              if ($sequence['RemoveExistingProducts'] -ne $sequence['InstallInitialize'] + 1) {
+              $initialize = $sequence['InstallInitialize']
+              $removal = $sequence['RemoveExistingProducts']
+              $between = @($sequence.Keys | Where-Object { $sequence[$_] -gt $initialize -and $sequence[$_] -lt $removal })
+              $unexpected = @($between | Where-Object { $_ -notin 'SetDisableOldRecursiveRemovalCommand', 'DisableOldRecursiveRemoval' })
+              if ($null -eq $initialize -or $null -eq $removal -or $removal -le $initialize -or $unexpected.Count -ne 0) {
                 throw 'MSI must remove the previous launcher inside the install transaction.'
               }
               # Updates and uninstalls must never delete the launcher folder recursively, and must
