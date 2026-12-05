@@ -468,11 +468,18 @@ offline build fails. Releases that keep their dependencies don't.
 After changing a plugin or dependency, regenerate the file and commit it:
 
 ```bash
-./gradlew -I flathub/sources.init.gradle.kts flatpakGradleGenerator --no-configuration-cache
+python3 scripts/launcher_flathub.py --regenerate
 ```
 
+This runs `./gradlew -I flathub/sources.init.gradle.kts flatpakGradleGenerator`. The generator
+fetches every POM and module itself, logs a failed download and carries on, so a rate-limited run
+would write an incomplete list. The script retries such runs; if the repositories stay
+unreachable it puts the previous list back and exits with status 2, naming the artifacts. A
+download that cannot succeed, such as a 404 for a JAR or POM, fails at once with status 1.
+
 The **Launcher Flathub readiness** workflow runs on x64 and arm64, the architectures Flathub builds.
-It fails if `gradle-sources.json` is stale, downloads only the listed artifacts with
+It fails if `gradle-sources.json` is stale (when Maven rate-limits the runner it warns and skips
+that comparison, since the offline build still proves the list is complete), downloads only the listed artifacts with
 [`scripts/launcher_flathub.py`](scripts/launcher_flathub.py), runs `stageFlathub` offline with an
 empty Gradle cache, validates the desktop entry and metainfo with `desktop-file-validate` and
 Flathub's `flatpak-builder-lint`, and starts the staged launcher. It publishes nothing.

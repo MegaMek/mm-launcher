@@ -33,7 +33,8 @@
 
 // Regenerates flathub/gradle-sources.json, the Maven artifacts that the Flathub manifest
 // downloads before its offline build. Run after changing a plugin or dependency:
-//   ./gradlew -I flathub/sources.init.gradle.kts flatpakGradleGenerator --no-configuration-cache
+//   python3 scripts/launcher_flathub.py --regenerate
+// which runs flatpakGradleGenerator with this script and retries when a download was rate-limited.
 
 initscript {
     repositories {

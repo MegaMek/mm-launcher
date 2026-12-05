@@ -1008,8 +1008,14 @@ class WorkflowStructureTest {
         assertTrue(names.indexOf("Restore the listed artifacts") < downloadIndex);
         assertTrue(names.indexOf("Save the listed artifacts") == downloadIndex + 1,
                 "save exactly what the download step verified, before any build writes there");
-        assertTrue(step(job, "Check that flathub/gradle-sources.json matches the build's dependencies")
-                .path("run").asText().contains("git diff --exit-code -- flathub/gradle-sources.json"));
+        String generator = step(job, "Check that flathub/gradle-sources.json matches the build's dependencies")
+                .path("run").asText();
+        assertTrue(generator.contains("python3 -B scripts/launcher_flathub.py --regenerate"),
+                "a rate-limited generator writes a partial list; regenerate through the retrying script");
+        assertTrue(generator.indexOf("--regenerate") < generator.indexOf("git diff"));
+        assertTrue(generator.contains("git checkout -- flathub/gradle-sources.json"),
+                "when Maven stays unreachable, the offline build must see the committed list");
+        assertTrue(generator.contains("git diff --exit-code -- flathub/gradle-sources.json"));
         assertTrue(step(job, "Validate the desktop entry and AppStream metadata").path("run").asText()
                 .contains("flatpak-builder-lint org.flatpak.Builder"));
         assertFalse(text.contains("secrets."));
