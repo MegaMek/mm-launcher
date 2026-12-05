@@ -25,9 +25,15 @@ GENERATE = ["-I", "flathub/sources.init.gradle.kts", "flatpakGradleGenerator", "
             "--no-configuration-cache", "--console=plain"]
 # The generator logs every miss and carries on, writing whatever it did fetch.
 FAILED_DOWNLOAD = re.compile(r"Failed to download (\S+) after \d+ attempt\(s\): (.*)")
-# Misses every run has: artifacts without Gradle module metadata, and a POM property the
-# generator cannot resolve. Anything else means the list may be missing entries.
-EXPECTED_MISS = re.compile(r"HTTP 404\s*$|Illegal character in path")
+# Two POM URLs the generator builds from a parent POM's properties without resolving them.
+# They are not real artifacts: the real xmlpull POM is listed under its resolved version, and
+# the offline build proves nothing from junit is needed.
+UNRESOLVED_PROPERTY_URLS = frozenset({
+    "https://plugins.gradle.org/m2/junit/junit/${version.junit}/junit-${version.junit}.pom",
+    "https://plugins.gradle.org/m2/xmlpull/xmlpull/${version.xmlpull}/"
+    "xmlpull-${version.xmlpull}.pom",
+})
+RETRYABLE_HTTP = re.compile(r"HTTP (408|429|5\d\d)")
 REGENERATE_ATTEMPTS = 3
 REGENERATE_WAIT_SECONDS = 30
 
@@ -107,10 +113,30 @@ def download(sources_file, root, fetcher=fetch):
     return count
 
 
-def unreachable(output):
-    """The downloads in the generator's output that failed for a reason a retry could fix."""
-    return [(url, reason.strip()) for url, reason in FAILED_DOWNLOAD.findall(output)
-            if not EXPECTED_MISS.search(reason)]
+def failed_downloads(output):
+    """Splits the generator's misses into those a retry could fix and those it cannot.
+
+    Every run misses Gradle module metadata, which most artifacts do not publish, and the two
+    unresolved-property POMs; those are ignored. Rate limits, server errors and network errors
+    are retryable. Any other miss, such as a 404 for a JAR or POM, leaves a needed entry out.
+    """
+    retryable, permanent = [], []
+    for url, reason in FAILED_DOWNLOAD.findall(output):
+        reason = reason.strip()
+        if url.endswith(".module") and reason == "HTTP 404":
+            continue
+        if url in UNRESOLVED_PROPERTY_URLS and reason.startswith("Illegal character in path"):
+            continue
+        if RETRYABLE_HTTP.fullmatch(reason) or not (
+                reason.startswith("HTTP ") or reason.startswith("Illegal character")):
+            retryable.append((url, reason))
+        else:
+            permanent.append((url, reason))
+    return retryable, permanent
+
+
+def listing(missed):
+    return "\n".join(f"  {url}: {reason}" for url, reason in missed)
 
 
 def run_generator(root="."):
@@ -129,27 +155,38 @@ def regenerate(runner=run_generator, sleep=time.sleep, attempts=REGENERATE_ATTEM
                wait=REGENERATE_WAIT_SECONDS, sources=None):
     """Runs the generator until no download fails for a reason a retry could fix.
 
-    If the repositories stay unreachable, puts back the list that was there before, so a
-    partial list never replaces it, and raises UnreachableError.
+    On any failure, puts back the list that was there before, so a partial list never
+    replaces it. Raises UnreachableError if the repositories stay unreachable, and
+    SourcesError if the generator fails or a needed download cannot succeed.
     """
     previous = Path(sources).read_bytes() if sources and Path(sources).is_file() else None
+    try:
+        return _regenerate(runner, sleep, attempts, wait)
+    except SourcesError:
+        if previous is not None:
+            Path(sources).write_bytes(previous)
+        raise
+
+
+def _regenerate(runner, sleep, attempts, wait):
     for attempt in range(1, attempts + 1):
         status, output = runner()
         if status != 0:
             raise SourcesError(f"the generator failed with exit code {status}")
-        missed = unreachable(output)
-        if not missed:
+        retryable, permanent = failed_downloads(output)
+        if permanent:
+            raise SourcesError("these downloads failed, so the list would miss needed entries; "
+                               f"check the dependency versions:\n{listing(permanent)}")
+        if not retryable:
             return attempt
         if attempt < attempts:
-            print(f"{len(missed)} downloads failed (for example {missed[0][0]}: {missed[0][1]}); "
-                  f"retrying in {wait * attempt} s", file=sys.stderr, flush=True)
+            print(f"{len(retryable)} downloads failed (for example {retryable[0][0]}: "
+                  f"{retryable[0][1]}); retrying in {wait * attempt} s",
+                  file=sys.stderr, flush=True)
             sleep(wait * attempt)
-    if previous is not None:
-        Path(sources).write_bytes(previous)
-    listed = "\n".join(f"  {url}: {reason}" for url, reason in missed)
     raise UnreachableError(
         f"Maven repositories stayed unreachable after {attempts} attempts, so the list was left "
-        f"as it was. Rerun later. Failed downloads:\n{listed}")
+        f"as it was. Rerun later. Failed downloads:\n{listing(retryable)}")
 
 
 def main(arguments=None):

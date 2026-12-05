@@ -105,21 +105,54 @@ class RegenerateSourcesTest(unittest.TestCase):
         return flathub.regenerate(lambda: next(runs), self.slept.append, attempts=3, wait=30)
 
     def test_misses_every_run_has_are_not_failures(self):
-        self.assertEqual([], flathub.unreachable(EXPECTED_MISSES))
+        self.assertEqual(([], []), flathub.failed_downloads(EXPECTED_MISSES))
         self.assertEqual(1, self.regenerate((0, EXPECTED_MISSES)))
         self.assertEqual([], self.slept)
 
-    def test_reports_rate_limits_server_errors_and_timeouts(self):
+    def test_rate_limits_server_errors_and_network_errors_are_retryable(self):
         output = RATE_LIMITED + (
             "Failed to download https://repo.maven.apache.org/maven2/c/d/1/d-1.jar "
             "after 3 attempt(s): HTTP 503\n"
             "Failed to download https://plugins.gradle.org/m2/e/f/1/f-1.pom "
             "after 3 attempt(s): Connect timed out\n")
-        self.assertEqual([
+        self.assertEqual(([
             ("https://repo.maven.apache.org/maven2/a/b/1/b-1.pom", "HTTP 429"),
             ("https://repo.maven.apache.org/maven2/c/d/1/d-1.jar", "HTTP 503"),
             ("https://plugins.gradle.org/m2/e/f/1/f-1.pom", "Connect timed out"),
-        ], flathub.unreachable(output))
+        ], []), flathub.failed_downloads(output))
+
+    def test_only_module_metadata_and_the_known_unresolved_poms_may_be_missing(self):
+        output = (
+            "Failed to download https://repo.maven.apache.org/maven2/a/b/1/b-1.jar "
+            "after 1 attempt(s): HTTP 404\n"
+            "Failed to download https://repo.maven.apache.org/maven2/a/b/1/b-1.pom "
+            "after 1 attempt(s): HTTP 404\n"
+            "Failed to download https://plugins.gradle.org/m2/a/b/${version.b}/b-${version.b}.pom "
+            "after 3 attempt(s): Illegal character in path at index 30: x\n"
+            "Failed to download https://repo.maven.apache.org/maven2/a/b/1/b-1.module "
+            "after 1 attempt(s): HTTP 403\n")
+        retryable, permanent = flathub.failed_downloads(output)
+        self.assertEqual([], retryable)
+        self.assertEqual(["b-1.jar", "b-1.pom", "b-${version.b}.pom", "b-1.module"],
+                         [url.rsplit("/", 1)[1] for url, _ in permanent])
+
+    def test_a_needed_download_that_cannot_succeed_fails_at_once_and_keeps_the_list(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        sources = Path(temporary.name) / "gradle-sources.json"
+        sources.write_text("committed", encoding="utf-8")
+
+        def missing_jar():
+            sources.write_text("partial", encoding="utf-8")
+            return 0, RATE_LIMITED + (
+                "Failed to download https://repo.maven.apache.org/maven2/a/b/2/b-2.jar "
+                "after 1 attempt(s): HTTP 404\n")
+
+        with self.assertRaisesRegex(flathub.SourcesError, r"miss needed entries[\s\S]*b-2\.jar"):
+            flathub.regenerate(missing_jar, self.slept.append, attempts=3, wait=30,
+                               sources=sources)
+        self.assertEqual([], self.slept)
+        self.assertEqual("committed", sources.read_text(encoding="utf-8"))
 
     def test_retries_with_growing_waits_until_every_download_succeeds(self):
         self.assertEqual(3, self.regenerate((0, RATE_LIMITED), (0, RATE_LIMITED),

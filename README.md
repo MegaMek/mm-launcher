@@ -474,7 +474,8 @@ python3 scripts/launcher_flathub.py --regenerate
 This runs `./gradlew -I flathub/sources.init.gradle.kts flatpakGradleGenerator`. The generator
 fetches every POM and module itself, logs a failed download and carries on, so a rate-limited run
 would write an incomplete list. The script retries such runs; if the repositories stay
-unreachable it puts the previous list back and exits with status 2, naming the artifacts.
+unreachable it puts the previous list back and exits with status 2, naming the artifacts. A
+download that cannot succeed, such as a 404 for a JAR or POM, fails at once with status 1.
 
 The **Launcher Flathub readiness** workflow runs on x64 and arm64, the architectures Flathub builds.
 It fails if `gradle-sources.json` is stale (when Maven rate-limits the runner it warns and skips
