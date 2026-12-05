@@ -36,6 +36,10 @@ class SourcesError(Exception):
     pass
 
 
+class UnreachableError(SourcesError):
+    """Maven repositories kept refusing downloads, so a regenerated list would be incomplete."""
+
+
 def entries(sources_file):
     try:
         listed = json.loads(Path(sources_file).read_text(encoding="utf-8"))
@@ -122,7 +126,13 @@ def run_generator(root="."):
 
 
 def regenerate(runner=run_generator, sleep=time.sleep, attempts=REGENERATE_ATTEMPTS,
-               wait=REGENERATE_WAIT_SECONDS):
+               wait=REGENERATE_WAIT_SECONDS, sources=None):
+    """Runs the generator until no download fails for a reason a retry could fix.
+
+    If the repositories stay unreachable, puts back the list that was there before, so a
+    partial list never replaces it, and raises UnreachableError.
+    """
+    previous = Path(sources).read_bytes() if sources and Path(sources).is_file() else None
     for attempt in range(1, attempts + 1):
         status, output = runner()
         if status != 0:
@@ -134,10 +144,12 @@ def regenerate(runner=run_generator, sleep=time.sleep, attempts=REGENERATE_ATTEM
             print(f"{len(missed)} downloads failed (for example {missed[0][0]}: {missed[0][1]}); "
                   f"retrying in {wait * attempt} s", file=sys.stderr, flush=True)
             sleep(wait * attempt)
+    if previous is not None:
+        Path(sources).write_bytes(previous)
     listed = "\n".join(f"  {url}: {reason}" for url, reason in missed)
-    raise SourcesError(
-        f"Maven repositories stayed unreachable after {attempts} attempts, so "
-        f"flathub/gradle-sources.json would be incomplete. Rerun later. Failed downloads:\n{listed}")
+    raise UnreachableError(
+        f"Maven repositories stayed unreachable after {attempts} attempts, so the list was left "
+        f"as it was. Rerun later. Failed downloads:\n{listed}")
 
 
 def main(arguments=None):
@@ -145,14 +157,19 @@ def main(arguments=None):
     parser.add_argument("--sources", default="flathub/gradle-sources.json")
     parser.add_argument("--root", default=".", help="folder that receives offline-repository/")
     parser.add_argument("--regenerate", action="store_true",
-                        help="rewrite flathub/gradle-sources.json instead of downloading it")
+                        help="rewrite flathub/gradle-sources.json instead of downloading it; "
+                             "exits 2 if Maven repositories stay unreachable")
     options = parser.parse_args(arguments)
     try:
         if options.regenerate:
-            attempts = regenerate(lambda: run_generator(options.root))
+            attempts = regenerate(lambda: run_generator(options.root),
+                                  sources=Path(options.root, "flathub", "gradle-sources.json"))
             print(f"flathub/gradle-sources.json regenerated in {attempts} attempt(s)")
             return 0
         count = download(options.sources, options.root)
+    except UnreachableError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     except SourcesError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

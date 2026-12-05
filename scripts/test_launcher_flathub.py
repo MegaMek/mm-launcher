@@ -1,11 +1,14 @@
 # Copyright (C) 2026 The MegaMek Team. All Rights Reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import launcher_flathub as flathub
 
@@ -123,11 +126,29 @@ class RegenerateSourcesTest(unittest.TestCase):
                                             (0, EXPECTED_MISSES)))
         self.assertEqual([30, 60], self.slept)
 
-    def test_fails_naming_the_unreachable_artifacts_instead_of_a_stale_list(self):
-        with self.assertRaisesRegex(flathub.SourcesError,
+    def test_fails_naming_the_unreachable_artifacts_and_keeps_the_previous_list(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        sources = Path(temporary.name) / "gradle-sources.json"
+        sources.write_text("committed", encoding="utf-8")
+
+        def partial():
+            sources.write_text("partial", encoding="utf-8")
+            return 0, RATE_LIMITED
+
+        with self.assertRaisesRegex(flathub.UnreachableError,
                                     r"unreachable after 3 attempts[\s\S]*b-1\.pom: HTTP 429"):
-            self.regenerate((0, RATE_LIMITED), (0, RATE_LIMITED), (0, RATE_LIMITED))
+            flathub.regenerate(partial, self.slept.append, attempts=3, wait=30, sources=sources)
         self.assertEqual([30, 60], self.slept)
+        self.assertEqual("committed", sources.read_text(encoding="utf-8"))
+
+    def test_unreachable_repositories_exit_2_and_other_failures_exit_1(self):
+        for error, code in ((flathub.UnreachableError("rate limited"), 2),
+                            (flathub.SourcesError("generator failed"), 1)):
+            with self.subTest(code=code), \
+                    mock.patch.object(flathub, "regenerate", side_effect=error), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(code, flathub.main(["--regenerate"]))
 
     def test_a_failing_generator_is_not_retried(self):
         with self.assertRaisesRegex(flathub.SourcesError, "exit code 1"):

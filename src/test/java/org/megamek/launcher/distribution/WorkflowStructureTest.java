@@ -1013,6 +1013,8 @@ class WorkflowStructureTest {
         assertTrue(generator.contains("python3 -B scripts/launcher_flathub.py --regenerate"),
                 "a rate-limited generator writes a partial list; regenerate through the retrying script");
         assertTrue(generator.indexOf("--regenerate") < generator.indexOf("git diff"));
+        assertTrue(generator.contains("git checkout -- flathub/gradle-sources.json"),
+                "when Maven stays unreachable, the offline build must see the committed list");
         assertTrue(generator.contains("git diff --exit-code -- flathub/gradle-sources.json"));
         assertTrue(step(job, "Validate the desktop entry and AppStream metadata").path("run").asText()
                 .contains("flatpak-builder-lint org.flatpak.Builder"));

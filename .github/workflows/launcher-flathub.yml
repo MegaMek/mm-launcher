@@ -68,14 +68,24 @@ jobs:
         with:
           cache-read-only: ${{ github.event_name != 'push' }}
 
+      # The generator fetches every POM and module itself, past the Gradle cache, so a rate-limited
+      # runner can stay locked out for minutes. The script retries, and if Maven stays unreachable
+      # it keeps the committed list and exits 2: the offline build below still proves that list is
+      # complete, so only the check for unneeded or outdated entries is skipped.
       - name: Check that flathub/gradle-sources.json matches the build's dependencies
         if: matrix.id == 'linux-x64'
         shell: bash
         run: |
-          python3 -B scripts/launcher_flathub.py --regenerate || {
-            echo "::error::Could not regenerate flathub/gradle-sources.json; the log above names the cause. A Maven rate limit clears on a rerun."
+          status=0
+          python3 -B scripts/launcher_flathub.py --regenerate || status=$?
+          if [ "$status" -eq 2 ]; then
+            git checkout -- flathub/gradle-sources.json
+            echo "::warning::Maven repositories rate-limited this runner, so flathub/gradle-sources.json was not regenerated. The offline build still proves the committed list is complete."
+            exit 0
+          elif [ "$status" -ne 0 ]; then
+            echo "::error::Could not regenerate flathub/gradle-sources.json; the log above names the cause."
             exit 1
-          }
+          fi
           git diff --exit-code -- flathub/gradle-sources.json || {
             echo "::error::flathub/gradle-sources.json is stale. Regenerate it with the command in flathub/sources.init.gradle.kts and commit it."
             exit 1
