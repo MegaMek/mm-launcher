@@ -64,19 +64,14 @@ jobs:
           # Hosted runners preinstall older Temurin builds; always fetch the newest 21.
           check-latest: true
       - uses: gradle/actions/setup-gradle@v4
-      - name: Install verified WiX 3.14 binaries
+      - name: Install the .NET 8 runtime for WiX 7
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+      - name: Install verified WiX 7 toolset
         shell: pwsh
-        run: |
-          $url = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip'
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/wix314-binaries.zip"
-          $expected = '6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31'
-          $actual = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/wix314-binaries.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -cne $expected) { throw "WiX archive SHA-256 mismatch: $actual" }
-          New-Item -ItemType Directory -Force .tools/wix314 | Out-Null
-          Expand-Archive "$env:RUNNER_TEMP/wix314-binaries.zip" -DestinationPath .tools/wix314
-          if (!(Test-Path .tools/wix314/candle.exe) -or !(Test-Path .tools/wix314/light.exe)) {
-            throw 'WiX binaries are missing after extraction.'
-          }
+        # Pinned nuget.org packages, SHA-256 checked by the script before extraction.
+        run: ./scripts/install_wix.ps1
       - name: Install the .NET 10 runtime for the Artifact Signing client
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -90,7 +85,7 @@ jobs:
       - name: Install verified Windows signing tools
         shell: pwsh
         run: ./scripts/install_windows_signing.ps1
-      - name: Build the signed Windows MSI without installing
+      - name: Build the signed Windows setup .exe and MSI without installing
         shell: pwsh
         env:
           AZURE_SIGNING_ENDPOINT: ${{ needs.plan.outputs.endpoint }}
@@ -102,9 +97,9 @@ jobs:
         env:
           WINDOWS_PUBLISHER: ${{ needs.plan.outputs.publisher }}
         run: |
-          $msi = @(Get-ChildItem build/distributions -File -Filter 'MegaMek-Launcher-*-windows-x64.msi')
-          if ($msi.Count -ne 1) { throw 'Expected exactly one Windows MSI.' }
-          $version = [regex]::Match($msi[0].Name, '^MegaMek-Launcher-([0-9]+\.[0-9]+\.[0-9]+)-').Groups[1].Value
+          $setup = @(Get-ChildItem build/distributions -File -Filter 'MegaMek-Launcher-*-windows-x64.exe')
+          if ($setup.Count -ne 1) { throw 'Expected exactly one Windows setup .exe.' }
+          $version = [regex]::Match($setup[0].Name, '^MegaMek-Launcher-([0-9]+\.[0-9]+\.[0-9]+)-').Groups[1].Value
           ./scripts/verify_launcher_windows_signature.ps1 -Version $version -Commit $env:SOURCE_COMMIT `
             -Publisher $env:WINDOWS_PUBLISHER -Verification build/distributions/windows-x64-signing.json
       - name: Retain the test-only signed installer
@@ -112,6 +107,8 @@ jobs:
         with:
           name: TEST-ONLY-Windows-signed-launcher-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            build/distributions/MegaMek-Launcher-*-windows-x64.exe
+            build/distributions/MegaMek-Launcher-*-windows-x64.exe.sha256
             build/distributions/MegaMek-Launcher-*-windows-x64.msi
             build/distributions/MegaMek-Launcher-*-windows-x64.msi.sha256
             build/distributions/windows-x64-signing.json
@@ -122,8 +119,8 @@ jobs:
         run: |
           @(
             '## Windows signing rehearsal passed'
-            'The MSI, its folder-picker custom action and the launcher executable are signed and timestamped by the configured publisher.'
-            'This is a test-only installer for SmartScreen and Smart App Control testing.'
+            'The setup .exe, its Burn engine, the MSI, its install-folder custom action and the launcher executable are signed and timestamped by the configured publisher.'
+            'These are test-only installers for SmartScreen and Smart App Control testing.'
             'No release, tag, candidate branch or version change was created.'
             'Release signing remains separately controlled by LAUNCHER_SIGNING_ENABLED.'
           ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY

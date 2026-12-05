@@ -3,9 +3,10 @@
 ## Native installer CI
 
 The generic archive described below remains a developer-only prototype;
-CI does not build, verify or upload it. CI builds five native
+CI does not build, verify or upload it. CI builds six native
 installer/checksum pairs, each on its target host:
-`MegaMek-Launcher-<version>-windows-x64.msi`,
+`MegaMek-Launcher-<version>-windows-x64.exe`,
+`MegaMek-Launcher-<version>-windows-x64.msi` (transition asset, see below),
 `MegaMek-Launcher-<version>-linux-x64.deb`,
 `MegaMek-Launcher-<version>-linux-x64.rpm`, and
 `MegaMek-Launcher-<version>-macos-{intel,apple-silicon}.pkg`.
@@ -16,14 +17,25 @@ asset alongside the installers but is never self-updated: released portable copi
 offer to open the newer release's page. A separate job builds
 `MegaMek-Launcher-<version>-linux-x64.flatpak` from that archive; it is also a release asset that only
 offers to open the newer release's page.
-Each has an exact-name `.sha256` counterpart. MSI uses jpackage's
-full-module runtime and WiX 3.14; Linux and macOS use a host-native
+Each has an exact-name `.sha256` counterpart. The Windows setup `.exe` is a WiX 7
+Burn bundle (sources and theme in `src/distribution/windows/bundle`) that chains an
+intermediate MSI. The MSI packages a jpackage `app-image` (launcher EXE plus
+full-module runtime) with WiX 7 sources in `src/distribution/windows/msi`. CI reads
+the setup's version resource, extracts the chained MSI with `wix burn extract` and
+inspects its tables read-only. Launchers before the WiX 7 setup `.exe` (up to 0.14.44) only self-update from a release's
+`windows-x64.msi`, so the Windows job also publishes that exact chained MSI under that
+name; CI checks it is byte-identical to the MSI inside the setup. Installed directly, it
+upgrades their jpackage MSI in place (same upgrade UUID, folder and shortcuts) and their
+next self-update then uses the setup `.exe`, whose bundle takes the product over and
+leaves a single Installed Apps entry. Drop the asset once those launchers are gone.
+Linux and macOS use a host-native
 `ALL-MODULE-PATH` jlink image passed to jpackage via `--runtime-image`.
 These images retain `bin/java` for games, `lib/modules`, and upstream
 `legal/` notices. CI only inspects installer contents and checksums;
 the native-installer workflow never installs them or publishes a release. A separate manual
-release workflow reuses that complete build/test workflow before publication. Optional Windows MSI
-signing and separate Apple signing/notarization are prepared but disabled by default;
+release workflow reuses that complete build/test workflow before publication. Windows signing
+(Azure Artifact Signing) is disabled by default. Apple signing/notarization
+is prepared but disabled by default;
 account setup and live verification remain pending. Linux signing remains outside this integration.
 
 Linux's stable package name is `megamek-launcher` under `/opt`; the macOS
@@ -53,56 +65,63 @@ upgrades. The Windows MSI retains its per-user installation folder and
 upgrade UUID described below. The archive tasks are still available for
 development (including `verifyProvidedArchive`), but are not part of the CI installer contract.
 The MSI keeps the permanent upgrade UUID and the per-user default binary directory
-`%LOCALAPPDATA%\Programs\MegaMek Launcher`. Welcome shows the folder with a
-**Change…** button that runs an immediate WiX DTF custom action (built by the
-`windowsInstallerFolderPicker` Gradle task from `src/distribution/windows/folder-picker`)
-showing the standard Windows folder dialog. The result is always a dedicated
+`%LOCALAPPDATA%\Programs\MegaMek Launcher`. The setup bundle's install page shows the
+folder with a **Change...** button (a Burn `BrowseDirectoryAction`) that opens the standard
+Windows folder dialog, and passes the pick to the MSI as `LAUNCHER_INSTALL_FOLDER`. An
+immediate WiX 7 DTF custom action (built by the `windowsInstallerFolderCheck` Gradle task
+from `src/distribution/windows/install-folder`) runs before anything changes and turns it
+into `INSTALLDIR`. The result is always a dedicated
 `MegaMek Launcher` folder inside the user's pick, because the installer owns
 `INSTALLDIR`; folders the user cannot write to without
 elevation are rejected, and so is any pick that overlaps the launcher's own state
 folders under `%LOCALAPPDATA%` (`MegaMek Launcher` or legacy `MegaMek`) or that already
 holds other files, unless it is the current or recorded install (or a launcher in the
-jpackage default folder). A grey hint under the folder tells users that games can be
+jpackage default folder). A rejection shows its reason and fails setup with the existing
+installation untouched; the user runs setup again to pick another folder, because Burn
+needs a fresh detect before it can plan again and the stock WixStdBA only detects at
+startup. A grey hint under the folder tells users that games can be
 installed anywhere from the launcher later, since game payloads use their own folders.
-Because MSI never redraws a dialog after a custom action,
-**Change…** switches between two identical Welcome dialogs. An HKCU `InstallDir`
-value records the folder; AppSearch restores it for interactive and silent upgrades
-unless the command line sets `INSTALLDIR`, and the launcher's self-update accepts
-the recorded folder. This is
+An HKCU `InstallDir`
+value records the folder; the bundle seeds its folder from it, and AppSearch restores it
+for direct-MSI and silent upgrades unless the command line sets `INSTALLDIR`, and the
+launcher's self-update accepts the recorded folder. This is
 separate from mutable registry state under `%LOCALAPPDATA%\MegaMek Launcher`,
-which MSI removal must not own. Its self-contained WiX 3 UI override shows
+which MSI removal must not own. Its self-contained WiX 7 UI shows
 `[INSTALLDIR]` on Welcome after MSI directory costing, then a modeless progress
 dialog before `ExecuteAction` (a modal dialog there would block the install).
-Welcome has a checked-by-default Create a desktop shortcut option. This uses
-jpackage's own conditional `DesktopFolder` shortcut component, not a shell
+Welcome has a checked-by-default Create a desktop shortcut option. This drives
+the MSI's own conditional `DesktopFolder` shortcut component, not a shell
 script: unchecking it disables that component. An HKCU installer-owned opt-out
 registry component records only the unchecked choice; AppSearch restores it
-before `RemoveExistingProducts` during silent `/qn` upgrades. The build moves
-jpackage's `RemoveExistingProducts` from before `CostInitialize` to right after
-`InstallInitialize` (`src/distribution/windows/schedule-upgrade-removal.ps1`), so the
-previous version is removed inside the installation transaction: a failed upgrade
-rolls back to the previous launcher's files instead of leaving none. CI verifies it.
-jpackage also adds a WiX `RemoveFolderEx` row that deletes `INSTALLDIR` recursively on
-uninstall, and an upgrade uninstalls the previous version, so launchers up to 0.14.43
-deleted everything a player had put in the launcher folder, games included. The build
-deletes those rows (`src/distribution/windows/remove-recursive-folder-removal.ps1`);
-Windows Installer still removes the files it installed. Because an upgrade runs the
-previous version's own cached uninstall, the immediate `DisableOldRecursiveRemoval`
-custom action first deletes the `RM_RF*` values under each
+before `RemoveExistingProducts` during silent `/qn` upgrades. The MSI schedules
+`RemoveExistingProducts` right after `InstallInitialize`, so the previous version is
+removed inside the installation transaction: a failed upgrade rolls back to the previous
+launcher's files instead of leaving none. CI verifies it.
+The setup bundle seeds its own desktop checkbox from that same registry value,
+passes the result as `LAUNCHER_DESKTOP_SHORTCUT` and sets `LAUNCHER_DESKTOP_CHOSEN`
+so the MSI does not override the bundle's choice; silent `/passive` self-updates
+therefore keep a previous opt-out.
+Launchers up to 0.14.43 were jpackage MSIs whose WiX `RemoveFolderEx` row deleted
+`INSTALLDIR` recursively on uninstall, and an upgrade uninstalls the previous version, so
+they deleted everything a player had put in the launcher folder, games included. The WiX 7
+MSI has no `RemoveFolderEx`; Windows Installer removes only the files it installed. Because
+an upgrade runs the previous version's own cached uninstall, the immediate
+`DisableOldRecursiveRemoval` custom action first deletes the `RM_RF*` values under each
 `HKCU\Software\MegaMek\MegaMek Launcher\<version>` key; without them the old
 `WixRemoveFoldersEx` action, which continues on error, finds no folder to recurse into.
-It runs PowerShell through WiX's native `WixQuietExec64`, because a DTF custom action
+It runs PowerShell through WiX's native `WixQuietExec`, because a DTF custom action
 cannot unpack itself in the execute sequence, which silent self-updates rely on. It fails
 closed: if PowerShell can't start, the launcher key can't be listed, a value can't be
 deleted or read back, or one remains, setup stops before anything is uninstalled. Only a
 missing launcher key counts as success; an unreadable one does not.
-The build script and CI both check that no rows remain and that the action runs before
+The build (`src/distribution/windows/check-recursive-folder-removal.ps1`) and CI both check
+that the MSI has no `RemoveFolderEx` table and that the action runs before
 `RemoveExistingProducts` and is not marked to continue on error. The launcher itself refuses
 to install, import or locate a game inside, or around, its own program folder on every
 platform, and never suggests a folder inside a game folder or its own folder.
 An interactive upgrade may change that choice on Welcome. Removing the MSI
 removes only its owned shortcut and preference component, not unrelated desktop
-entries. The Start menu shortcut is independent. The interactive completion
+entries. The Start menu shortcut, in a **MegaMek** Start menu folder, is independent. The interactive completion
 screen displays a checked Launch MegaMek Launcher box on the interactive finish
 dialog; only the finish button publishes the launcher custom action. Both
 options use one native WiX CheckBox control each, with the label inside its
@@ -111,9 +130,10 @@ Finish; the right-side controls sit on the native light dialog background, not
 a baked cream panel. Silent `/qn` MSI upgrades cannot run that UI action.
 The installed EXE and MSI icon share an ICO derivative of MegaMek.png; the
 left-strip wizard BMP and progress banner derive from bundled first-launch art.
-The MSI artifact keeps the Gradle version in its filename, while Windows
+The setup `.exe` keeps the Gradle version in its filename, while Windows
 Installer ProductVersion uses the numeric portion (for example, `0.1.0` for
-`0.1.0-SNAPSHOT`), as required by jpackage/MSI.
+`0.1.0-SNAPSHOT`), as required by MSI. The ProductCode is derived from that
+version exactly as jpackage did, so jpackage-built installs upgrade in place.
 Regenerate the BMPs with Pillow using
 `python src/distribution/windows/msi/generate_art.py`; the source artwork stays
 in `artwork/`. Static MSI table inspection cannot certify an interactive
@@ -160,8 +180,8 @@ and never passed to installer/test jobs or publication. Apple signing credential
 confined to official release preflight and enabled macOS setup, never Windows/Linux or ordinary PR build steps.
 Artifacts come from the current workflow run, not a previous build or independently selected
 latest artifact. A read-only release-assets job validates the complete native build outputs
-and optionally signs the Windows MSI. It also binds both enabled Apple notarization records
-to the Mac packages and their post-stapling checksums. It uploads the final fourteen-file installer/archive/Flatpak/checksum set as
+and binds any enabled Windows signing record to the setup `.exe` and MSI. It also binds both enabled Apple notarization records
+to the Mac packages and their post-stapling checksums. It uploads the final sixteen-file installer/archive/Flatpak/checksum set as
 one immutable artifact. Publication and finalization both download that exact artifact ID,
 not the unsigned build outputs or a name selected from the newest run. Artifact IDs are captured
 as job outputs, so finalization-only reruns retain the original signed bytes even when the
@@ -242,9 +262,9 @@ platforms (Linux uses Xvfb). Failures stay visibly red with retained reports; th
 required branch checks.
 
 Before any release/tag write, [launcher_release.py](../scripts/launcher_release.py) requires exactly
-the seven expected installer/archive/Flatpak and checksum pairs, nonempty regular files, matching SHA-256 values, and
+the eight expected installer/archive/Flatpak and checksum pairs, nonempty regular files, matching SHA-256 values, and
 installers no larger than the updater's 300 MiB limit. It creates a new lightweight `v<version>` tag
-at the tested commit, uploads all fourteen files, and requires GitHub's uploaded state, immutable IDs,
+at the tested commit, uploads all sixteen files, and requires GitHub's uploaded state, immutable IDs,
 sizes, exact download URLs, and SHA-256 digests to match. A temporary GitHub draft is only an
 upload implementation detail: no human draft-review gate is added. After all checks, that same
 job publishes the release. A Core release is a normal stable release whose latest-stable endpoint,
@@ -287,18 +307,18 @@ candidate: an authorized owner must review manual version synchronization that p
 newer source changes, rather than forcing the old candidate onto main.
 The workflow never installs packages, assembles a game suite, or updates an
 installed launcher on a runner. A real self-update test requires separate explicit authorization
-to publish and to upgrade an older Windows MSI installation.
+to publish and to upgrade an older Windows launcher installation.
 
 ### Optional Windows signing
 
 Windows signing uses [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/)
-(formerly Trusted Signing). The scope is the **Windows launcher MSI only**, not game archives, the
+(formerly Trusted Signing). The scope is the **Windows launcher setup `.exe` and MSI only**, not game archives, the
 portable Windows archive or Linux/macOS installers. Ordinary PR, main-push and manual native CI
 builds stay unsigned and never sign in to Azure. Only the official manually dispatched release
 workflow signs release assets; a separate manual rehearsal signs test-only builds.
 
 Leave `LAUNCHER_SIGNING_ENABLED` unset or exactly `false` until a release should be signed. The
-disabled path preserves all seven installer/archive/Flatpak and checksum pairs byte-for-byte and
+disabled path preserves all eight installer/archive/Flatpak and checksum pairs byte-for-byte and
 needs no Azure configuration. Any other nonempty value except exactly `true` is an error, not
 permission to fall back to unsigned publication.
 
@@ -312,8 +332,13 @@ while Gradle builds:
    signed, whatever signature state jpackage left it in. Bundled runtime binaries keep their
    vendor signature; any that have none are signed with ours, and the build log and verifier
    report how many (none with the current Temurin runtime).
-2. The `LauncherFolderPicker.CA.dll` folder-picker custom action embedded in the MSI.
-3. The MSI, after the upgrade-removal scheduling edit, so nothing changes it afterwards.
+2. The `LauncherInstallFolder.CA.dll` install-folder custom action embedded in the MSI.
+3. The MSI, after the build has checked its recursive-removal safeguards, so nothing changes it
+   afterwards. The transition `.msi` asset is a copy of this signed MSI.
+4. The setup `.exe`'s Burn engine: `wix burn detach` extracts it, it is signed, and
+   `wix burn reattach` puts it back. Burn runs a cached copy of that engine, so it needs its
+   own signature.
+5. The setup `.exe` itself, last.
 
 Every signature uses SHA-256 and the `http://timestamp.acs.microsoft.com` timestamp server.
 Artifact Signing certificates are valid for only three days, so the timestamp is what keeps a
@@ -323,14 +348,15 @@ SHA-256) and authenticates only through the Azure CLI session from OIDC. The cli
 .NET 10 runtime, which the workflows install with `actions/setup-dotnet`.
 
 Before upload, `scripts/verify_launcher_windows_signature.ps1` requires a `Valid`, timestamped
-signature on all three files. Each must be signed by the configured publisher common name and
+signature on the setup `.exe`, its Burn engine (detached again from the final setup), the MSI,
+the custom action and the launcher executable. Each must be signed by the configured publisher common name and
 chain to a `Microsoft ID Verified CS *` issuer under
 `Microsoft Identity Verification Root Certificate Authority 2020`. Artifact Signing rotates its
-certificates daily across more than one intermediate, so the three files may have different
+certificates daily across more than one intermediate, so these files may have different
 issuing CAs. Every other app-image binary must be validly signed. The verifier writes each
 file's signer and chain to the job summary, and a bounded schema 2 record binding the
-publisher, the MSI's issuer, version, source commit and final MSI size and SHA-256 digest. Gradle
-writes the MSI checksum after signing. The release job runs on Linux and never re-signs: it only binds that
+publisher, the setup's issuer, version, source commit and the final size and SHA-256 digest of
+the setup `.exe` and the MSI. Gradle writes both checksums after signing. The release job runs on Linux and never re-signs: it only binds that
 record to the staged bytes (`scripts/launcher_signing.py verify-windows`). The publisher,
 provenance recorder and finalizer validate the same binding. Signed release notes name the
 publisher and Azure Artifact Signing; disabled release notes keep saying the installer is unsigned.
@@ -408,7 +434,7 @@ project's release profile, only changes configuration:
    tenant needs its own app.
 2. Update `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SIGNING_ENDPOINT`,
    `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE` and `WINDOWS_SIGNING_PUBLISHER`.
-3. Run the rehearsal below and check the signed MSI before the next release.
+3. Run the rehearsal below and check the signed setup `.exe` before the next release.
 4. Remove the old federated credential or role assignment.
 
 SmartScreen reputation follows the certificate, so the first releases under a new publisher can
@@ -422,8 +448,8 @@ repository, so a fork with its own Azure app, `windows-signing` environment and 
 rehearse before the main repository is configured. It ignores `LAUNCHER_SIGNING_ENABLED`.
 
 It runs the offline release tooling tests, validates and captures the Azure variables, builds the
-Windows MSI at the dispatched commit in the `windows-signing` environment, signs it and
-runs the same verifier. It then retains the signed MSI, its checksum and the verification
+Windows setup `.exe` and MSI at the dispatched commit in the `windows-signing` environment, signs
+them and runs the same verifier. It then retains the signed setup `.exe`, MSI, checksums and the verification
 record as a 14-day `TEST-ONLY-Windows-signed-launcher-<run>-<attempt>` artifact. Use these to test
 SmartScreen and Smart App Control behavior; do not distribute them. It has read-only repository
 permissions and creates no candidate branch, tag, release or version change.
@@ -704,7 +730,7 @@ Run the self-update regressions on Windows; only the second command needs a disp
 #### macOS and Linux
 
 The shared updater selects the exact published native asset, performs one streaming
-size/SHA-256 verification, and stages only the owned installer. All five native installers
+size/SHA-256 verification, and stages only the owned installer. All native installers
 must fit the 300 MiB self-update limit before publication.
 Existing native package inspection also checks the updater's exact entry point,
 package version/release and architecture; macOS's receipt, Distribution and app

@@ -121,11 +121,12 @@ class WorkflowStructureTest {
         }
         assertEquals(List.of("windows-x64", "linux-x64", "macos-intel", "macos-apple-silicon"), ids);
         assertEquals(List.of("windows-2025", "ubuntu-24.04", "macos-15-intel", "macos-15"), runners);
-        assertEquals(List.of("msi", "deb,rpm", "pkg", "pkg"), extensions);
+        assertEquals(List.of("exe,msi", "deb,rpm", "pkg", "pkg"), extensions);
         assertEquals(List.of(
                 "actions/checkout@v4",
                 "actions/setup-java@v4",
                 "gradle/actions/setup-gradle@v4",
+                "actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73",
                 "azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906",
                 "actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73",
                 "actions/upload-artifact@v4",
@@ -138,14 +139,21 @@ class WorkflowStructureTest {
         assertTrue(installers.path("steps").get(1).path("with").path("check-latest").asBoolean(),
                 "installers must not bundle the runner's preinstalled, possibly vulnerable Temurin");
 
-        JsonNode wix = step(installers, "Install verified WiX 3.14 binaries");
+        JsonNode dotnet = step(installers, "Install the .NET 8 runtime for WiX 7");
+        assertEquals("runner.os == 'Windows'", dotnet.path("if").asText(),
+                "the Windows runner needs a .NET runtime for WiX 7, signed or not");
+        assertEquals("8.0.x", dotnet.path("with").path("dotnet-version").asText(),
+                "WiX 7 is a framework-dependent .NET 8 tool");
+        JsonNode wix = step(installers, "Install verified WiX 7 toolset");
         assertEquals("runner.os == 'Windows'", wix.path("if").asText());
-        String wixStep = wix.path("run").asText();
-        assertTrue(wixStep.contains("wix3141rtm/wix314-binaries.zip"));
-        assertTrue(wixStep.contains("6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"));
-        assertTrue(wixStep.indexOf("Get-FileHash") < wixStep.indexOf("Expand-Archive"));
-        assertTrue(wixStep.indexOf("throw \"WiX archive SHA-256 mismatch")
-                < wixStep.indexOf("Expand-Archive"));
+        assertEquals("./scripts/install_wix.ps1", wix.path("run").asText().trim());
+        String wixScript = Files.readString(Path.of("scripts", "install_wix.ps1"), StandardCharsets.UTF_8);
+        assertTrue(wixScript.contains("$wixVersion = '7.0.1'"));
+        assertTrue(wixScript.contains("25209a1f73b20106621f11abe5e1a4e87c1d9f5c596795d246de7bb64446df17"));
+        assertTrue(wixScript.contains("e654f578e0a7d433819fe4cc343f9e37cb14f600fa061a6480857ba51334a075"));
+        assertTrue(wixScript.indexOf("Get-FileHash") < wixScript.indexOf("ExtractToFile"));
+        assertTrue(wixScript.indexOf("throw \"WiX package SHA-256 mismatch")
+                < wixScript.indexOf("ExtractToFile"));
         JsonNode linuxTools = step(installers, "Install Linux packaging tools");
         assertEquals("runner.os == 'Linux'", linuxTools.path("if").asText());
         assertTrue(linuxTools.path("run").asText().contains("sudo apt-get install -y rpm fakeroot"));
@@ -168,7 +176,11 @@ class WorkflowStructureTest {
         assertTrue(inspection.contains("$matchesForType.Count -ne 1"));
         assertTrue(inspection.contains("ReadAllText(\"$($file.FullName).sha256\")"));
         assertTrue(inspection.contains("if ($line -cne \"$actual  $($file.Name)\")"));
-        assertTrue(inspection.contains("OpenDatabase($file.FullName, 0)"), "MSI inspection must be read-only");
+        assertTrue(inspection.contains("burn extract -acceptEula wix7 $file.FullName"),
+                "the chained MSI is extracted from the setup bundle, never installed");
+        assertTrue(inspection.contains("OpenDatabase($payloads[0].FullName, 0)"), "MSI inspection must be read-only");
+        assertTrue(inspection.contains(".VersionInfo"), "the setup .exe version resource must match the release");
+        assertFalse(inspection.contains("Start-Process"), "verification must not execute the setup .exe");
         assertTrue(inspection.contains("pkgutil --expand-full"));
         assertTrue(inspection.contains("$file.Length -gt 300MB"));
         assertTrue(inspection.contains("SelectNodes('//pkg-ref[@version]')"));
@@ -196,7 +208,7 @@ class WorkflowStructureTest {
                 "failed-job retries may replace same-run CI artifacts, never published release assets");
         String paths = upload.path("with").path("path").asText();
         List<String> expectedPaths = new ArrayList<>();
-        for (String extension : List.of("msi", "deb", "rpm", "pkg")) {
+        for (String extension : List.of("exe", "msi", "deb", "rpm", "pkg")) {
             String base = "build/distributions/MegaMek-Launcher-*-${{ matrix.id }}." + extension;
             expectedPaths.add(base);
             expectedPaths.add(base + ".sha256");
@@ -328,11 +340,17 @@ class WorkflowStructureTest {
                 < text.indexOf("Upload native installers and SHA-256 files only"),
                 "unverified signatures must never be uploaded");
         String gradle = Files.readString(Path.of("build.gradle.kts"));
-        assertTrue(gradle.contains("\"--app-image\", appImage.absolutePath"),
+        assertTrue(gradle.contains("\"-bindpath\", \"AppImage=${appImage.absolutePath}\""),
                 "the MSI must package the app image whose launcher was already signed");
-        assertTrue(gradle.contains("signFiles(listOf(packed))"), "the folder-picker custom action must be signed");
-        assertTrue(gradle.indexOf("upgradeRemovalScript.get()") < gradle.indexOf("signFiles(listOf(generated))"),
-                "the MSI must be signed after its last edit");
+        assertTrue(gradle.contains("signFiles(listOf(packed))"), "the folder-check custom action must be signed");
+        assertTrue(gradle.indexOf("recursiveRemovalCheck.get()") < gradle.indexOf("signFiles(listOf(installer))"),
+                "the MSI must be signed after its last check");
+        int detach = gradle.indexOf("\"burn\", \"detach\"");
+        int engine = gradle.indexOf("signFiles(listOf(engine))");
+        int reattach = gradle.indexOf("\"burn\", \"reattach\"");
+        int bundle = gradle.lastIndexOf("signFiles(listOf(installer))");
+        assertTrue(detach >= 0 && detach < engine && engine < reattach && reattach < bundle,
+                "the Burn engine must be signed and reattached before the setup .exe is signed");
         assertTrue(gradle.contains("signFiles(listOf(launcher))")
                         && gradle.contains("it != launcher && it.extension"),
                 "the launcher must be signed on its own, never skipped by the unsigned-only runtime filter");
@@ -696,12 +714,16 @@ class WorkflowStructureTest {
         assertEquals("read", windows.path("permissions").path("contents").asText());
         assertEquals("azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906",
                 step(windows, "Sign in to Azure (OIDC, no stored secret)").path("uses").asText());
-        assertTrue(step(windows, "Build the signed Windows MSI without installing").path("run").asText()
+        assertTrue(step(windows, "Build the signed Windows setup .exe and MSI without installing").path("run").asText()
                 .contains("-PwindowsSigning=azure"));
         assertEquals("10.0.x", step(windows, "Install the .NET 10 runtime for the Artifact Signing client")
                 .path("with").path("dotnet-version").asText());
-        assertTrue(step(windows, "Install verified WiX 3.14 binaries").path("run").asText()
-                .contains("6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"));
+        assertEquals("8.0.x", step(windows, "Install the .NET 8 runtime for WiX 7")
+                .path("with").path("dotnet-version").asText());
+        assertEquals("./scripts/install_wix.ps1",
+                step(windows, "Install verified WiX 7 toolset").path("run").asText().trim());
+        assertTrue(step(windows, "Retain the test-only signed installer").path("with").path("path").asText()
+                .contains("windows-x64.exe"));
         assertTrue(step(windows, "Verify the publisher signatures").path("run").asText()
                 .contains("verify_launcher_windows_signature.ps1"));
         assertTrue(step(windows, "Retain the test-only signed installer").path("with").path("name").asText()

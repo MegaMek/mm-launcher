@@ -31,12 +31,14 @@ PROVENANCE_LIMIT = 16 * 1024
 PROVENANCE_ARCHIVE_LIMIT = 64 * 1024
 SIGNING_RECORD_LIMIT = 4096
 RELEASE_RUN = re.compile(r"^Launcher-Release-Run: ([1-9][0-9]{0,19})$", re.MULTILINE)
+# windows-x64.msi is a transition asset: launchers before the WiX 7 setup .exe only
+# self-update from an MSI. It is the exact MSI the setup .exe chains.
 INSTALLERS = (
-    "windows-x64.msi", "linux-x64.deb", "linux-x64.rpm", "linux-x64-portable.tar.gz", "linux-x64.flatpak",
+    "windows-x64.exe", "windows-x64.msi", "linux-x64.deb", "linux-x64.rpm", "linux-x64-portable.tar.gz", "linux-x64.flatpak",
     "macos-intel.pkg", "macos-apple-silicon.pkg",
 )
 APPLE_PLATFORMS = ("macos-intel", "macos-apple-silicon")
-WINDOWS_SIGNED_INSTALLERS = ("windows-x64.msi",)
+WINDOWS_SIGNED_INSTALLERS = ("windows-x64.exe", "windows-x64.msi")
 GUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 
 
@@ -910,7 +912,7 @@ def verified_release_push(github, root, environment):
                 or not isinstance(item.get("sha256"), str)
                 or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
             raise ReleaseError("Retained publication asset metadata is incomplete or malformed")
-        if item["name"].endswith((".msi", ".deb", ".rpm", ".pkg")) and item["size"] > INSTALLER_LIMIT:
+        if item["name"].endswith((".exe", ".msi", ".deb", ".rpm", ".pkg")) and item["size"] > INSTALLER_LIMIT:
             raise ReleaseError("Published installer exceeds the updater size limit")
         assets.append(Asset(Path(item["name"]), item["size"], item["sha256"]))
         identities[item["name"]] = item["id"]
@@ -952,7 +954,7 @@ def publish(github, version, commit, assets, signing_record=None, publisher=None
     notes = github.request("POST", f"{API}/releases/generate-notes", request)
     if not isinstance(notes, dict) or not isinstance(notes.get("body"), str):
         raise ReleaseError("GitHub did not return generated release notes")
-    windows_notice = ("The Windows MSI is Authenticode-signed and timestamped by "
+    windows_notice = ("The Windows setup .exe and MSI are Authenticode-signed and timestamped by "
                       f"{signing_record['publisher']} through Azure Artifact Signing. "
                       if signing_record is not None else "")
     signing_notice = ("Installers are unsigned; macOS packages are not notarized. "
@@ -963,6 +965,8 @@ def publish(github, version, commit, assets, signing_record=None, publisher=None
         signing_notice += ("Both macOS packages are Developer ID-signed, notarized by Apple and stapled. "
                            "Linux installers remain unsigned. ")
     body = (f"Native installers built and tested from [{commit}](https://github.com/{REPOSITORY}/commit/{commit}).\n\n"
+            "On Windows, install with the setup .exe; the .msi is only there so older launchers "
+            "can update themselves. "
             "Installed launchers support user-authorized self-update on Windows, macOS, and supported "
             "Linux desktops. Linux requires PolicyKit and apt-get or dnf. "
             "Other Linux distributions can use the Java-bundled portable tar.gz, which checks for new "

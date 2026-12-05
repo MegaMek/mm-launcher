@@ -329,6 +329,11 @@ class LauncherReleaseTest(unittest.TestCase):
         self.assertTrue(all(method == "GET" for method, _, _ in github.calls))
         return result
 
+    def test_windows_setup_exe_and_transition_msi_are_both_published_and_signed(self):
+        self.assertIn("windows-x64.exe", release.INSTALLERS)
+        self.assertIn("windows-x64.msi", release.INSTALLERS)
+        self.assertEqual(("windows-x64.exe", "windows-x64.msi"), release.WINDOWS_SIGNED_INSTALLERS)
+
     def test_release_finalization_push_reuses_builds_before_the_workflow_finishes(self):
         github, environment = self.ci_fixture()
         reused, reason = self.ci_plan(github, environment)
@@ -444,7 +449,7 @@ class LauncherReleaseTest(unittest.TestCase):
             elif failure == "msi-limit":
                 asset["size"] = release.INSTALLER_LIMIT + 1
             elif failure == "url":
-                asset["browser_download_url"] = "https://unofficial.invalid/file.msi"
+                asset["browser_download_url"] = "https://unofficial.invalid/file.exe"
             else:
                 asset["id"] = True
             with self.subTest(failure=failure), self.assertRaises(release.ReleaseError):
@@ -1107,7 +1112,7 @@ class LauncherReleaseTest(unittest.TestCase):
         self.assertNotEqual(COMMIT, github.reference["object"]["sha"])
         self.assertEqual("v0.14.6", github.release["tag_name"])
         self.assertFalse(github.release["draft"])
-        self.assertEqual(14, len(github.release["assets"]))
+        self.assertEqual(2 * len(release.INSTALLERS), len(github.release["assets"]))
         self.assertTrue(all(asset["name"].startswith("MegaMek-Launcher-0.14.6-")
                             for asset in github.release["assets"]))
         output.assert_called_once_with(
@@ -1153,22 +1158,22 @@ class LauncherReleaseTest(unittest.TestCase):
 
     def test_exact_package_and_checksum_pairs_are_verified(self):
         assets = self.assets()
-        self.assertEqual(14, len(assets))
+        self.assertEqual(2 * len(release.INSTALLERS), len(assets))
         self.assertIn(f"MegaMek-Launcher-{VERSION}-linux-x64.flatpak", [asset.path.name for asset in assets])
         for asset in assets:
             self.assertEqual(asset.path.stat().st_size, asset.size)
             self.assertEqual(hashlib.sha256(asset.path.read_bytes()).hexdigest(), asset.sha256)
         extra = self.directory / "unexpected.zip"
         extra.write_bytes(b"wrong artifact")
-        with self.assertRaisesRegex(release.ReleaseError, "exactly 7"):
+        with self.assertRaisesRegex(release.ReleaseError, f"exactly {len(release.INSTALLERS)}"):
             self.assets()
         extra.unlink()
         assets[0].path.unlink()
-        with self.assertRaisesRegex(release.ReleaseError, "exactly 7"):
+        with self.assertRaisesRegex(release.ReleaseError, f"exactly {len(release.INSTALLERS)}"):
             self.assets()
 
     def test_wrong_checksum_and_empty_installer_fail_before_publication(self):
-        file = self.directory / f"MegaMek-Launcher-{VERSION}-windows-x64.msi"
+        file = self.directory / f"MegaMek-Launcher-{VERSION}-windows-x64.exe"
         file.write_bytes(b"changed")
         with self.assertRaisesRegex(release.ReleaseError, "Checksum mismatch"):
             self.assets()
@@ -1178,7 +1183,7 @@ class LauncherReleaseTest(unittest.TestCase):
 
     def test_msi_limit_matches_the_updater_and_rejects_one_extra_byte(self):
         self.assertEqual(300 * 1024 * 1024, release.INSTALLER_LIMIT)
-        file = self.directory / f"MegaMek-Launcher-{VERSION}-windows-x64.msi"
+        file = self.directory / f"MegaMek-Launcher-{VERSION}-windows-x64.exe"
         with file.open("wb") as output:
             output.truncate(release.INSTALLER_LIMIT + 1)
         with self.assertRaisesRegex(release.ReleaseError, "300 MiB"):
@@ -1190,7 +1195,7 @@ class LauncherReleaseTest(unittest.TestCase):
         self.assertEqual(release.INSTALLER_LIMIT, self.assets()[0].size)
 
     def test_links_are_not_installer_inputs(self):
-        file = self.directory / f"MegaMek-Launcher-{VERSION}-windows-x64.msi"
+        file = self.directory / f"MegaMek-Launcher-{VERSION}-windows-x64.exe"
         target = self.root / "target"
         target.write_bytes(file.read_bytes())
         file.unlink()
@@ -1203,7 +1208,7 @@ class LauncherReleaseTest(unittest.TestCase):
 
     def test_native_installer_limits_match_the_shared_updater(self):
         for suffix in release.INSTALLERS:
-            if suffix.endswith(".msi"):
+            if suffix.endswith(".exe"):
                 continue
             with self.subTest(suffix=suffix):
                 file = self.directory / f"MegaMek-Launcher-{VERSION}-{suffix}"
@@ -1238,13 +1243,13 @@ class LauncherReleaseTest(unittest.TestCase):
         self.assertEqual(f"MegaMek Launcher {VERSION}", writes[2][2]["name"])
         self.assertTrue(published["body"].endswith("\n" + GENERATED_NOTES))
         self.assertNotIn("Experimental", published["body"])
-        self.assertEqual(14, sum("/assets?name=" in endpoint for _, endpoint, _ in writes))
+        self.assertEqual(2 * len(release.INSTALLERS), sum("/assets?name=" in endpoint for _, endpoint, _ in writes))
         self.assertEqual(("PATCH", f"{release.API}/releases/37",
                           {"draft": False, "prerelease": False, "make_latest": "true"}), writes[-1])
         self.assertFalse(github.release["draft"])
         self.assertFalse(github.release["prerelease"])
         self.assertEqual(f"{release.API}/releases/latest", github.calls[-1][1])
-        self.assertEqual(14, len(github.release["assets"]))
+        self.assertEqual(2 * len(release.INSTALLERS), len(github.release["assets"]))
         output.assert_called_once_with(
             f"Published https://github.com/{release.REPOSITORY}/releases/tag/v{VERSION}")
 
@@ -1264,18 +1269,18 @@ class LauncherReleaseTest(unittest.TestCase):
         github.draft_tag = "v" + VERSION
         release.publish(github, VERSION, COMMIT, self.assets())
         self.assertFalse(github.release["draft"])
-        self.assertEqual(14, len(github.release["assets"]))
+        self.assertEqual(2 * len(release.INSTALLERS), len(github.release["assets"]))
         self.assertEqual(1, sum(method == "PATCH" for method, _, _ in github.calls))
 
     def test_draft_upload_urls_must_match_the_same_release_and_asset(self):
-        name = f"MegaMek-Launcher-{VERSION}-windows-x64.msi"
+        name = f"MegaMek-Launcher-{VERSION}-windows-x64.exe"
         prefix = f"https://github.com/{release.REPOSITORY}/releases/download/"
         urls = (
             f"https://example.org/{name}",
             f"https://github.com/Someone/mm-launcher/releases/download/untagged-abc/{name}",
             prefix + f"untagged-abc/{name}",
             prefix + f"v0.14.6/{name}",
-            prefix + f"untagged-abe406fdea29a73d5316/wrong.msi",
+            prefix + f"untagged-abe406fdea29a73d5316/wrong.exe",
             prefix + f"untagged-abe406fdea29a73d5316/{name}?download=1",
             prefix + f"untagged-abe406fdea29a73d5316/{name}#fragment",
             prefix + f"untagged-abe406fdea29a73d5316/../{name}",
@@ -1299,7 +1304,7 @@ class LauncherReleaseTest(unittest.TestCase):
         self.assert_no_publication(github)
 
     def test_published_and_latest_assets_require_final_versioned_urls(self):
-        name = f"MegaMek-Launcher-{VERSION}-windows-x64.msi"
+        name = f"MegaMek-Launcher-{VERSION}-windows-x64.exe"
         temporary_url = (f"https://github.com/{release.REPOSITORY}/releases/download/"
                          f"untagged-abe406fdea29a73d5316/{name}")
         for phase in ("mutate_published", "mutate_latest"):
@@ -1316,7 +1321,7 @@ class LauncherReleaseTest(unittest.TestCase):
     def test_staged_metadata_drift_and_missing_digest_prevent_publication(self):
         for field, value in (("digest", None), ("digest", "sha256:" + "b" * 64),
                              ("state", "new"), ("size", 1), ("id", 999),
-                             ("browser_download_url", "https://example.org/installer.msi"),
+                             ("browser_download_url", "https://example.org/installer.exe"),
                              ("browser_download_url", [])):
             with self.subTest(field=field):
                 github = FakeGitHub()

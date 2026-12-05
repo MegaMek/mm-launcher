@@ -1,9 +1,10 @@
 # Copyright (C) 2026 The MegaMek Team. All Rights Reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Verifies an Azure Artifact Signing build of the Windows MSI before anything is
-# uploaded: the MSI, its folder-picker custom action and the launcher executable
-# must all carry a valid, timestamped signature from the approved publisher under
+# Verifies an Azure Artifact Signing build of the Windows installers before anything is
+# uploaded: the setup .exe, the Burn engine inside it, the MSI it chains (published
+# as the transition .msi), the MSI's install-folder custom action and the launcher
+# executable must all carry a valid, timestamped signature from the approved publisher under
 # Microsoft's identity verification root, and the rest of the app image must be
 # validly signed (by its vendor, or by us if it had no signature). Reports each
 # signature to the job summary and writes the record the release binds to the final bytes.
@@ -13,7 +14,8 @@ param(
     [Parameter(Mandatory)][string]$Commit,
     [Parameter(Mandatory)][string]$Publisher,
     [Parameter(Mandatory)][string]$Verification,
-    [string]$Build = (Join-Path $PSScriptRoot '..\build')
+    [string]$Build = (Join-Path $PSScriptRoot '..\build'),
+    [string]$Wix = (Join-Path $PSScriptRoot '..\.tools\wix7\wix.dll')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,16 +54,28 @@ function Assert-Signed([string]$Path, [switch]$Ours) {
 }
 
 $distributions = Join-Path $Build 'distributions'
+$setup = Get-Item -LiteralPath (Join-Path $distributions "MegaMek-Launcher-$Version-windows-x64.exe")
 $msi = Get-Item -LiteralPath (Join-Path $distributions "MegaMek-Launcher-$Version-windows-x64.msi")
 $image = Join-Path $Build 'packaging\windows-installer\app-image\MegaMek Launcher'
 $launcher = Join-Path $image 'MegaMek Launcher.exe'
 
+# Burn runs a cached copy of the engine embedded in the setup, so it must be signed itself.
+$engine = Join-Path ([IO.Path]::GetTempPath()) "mm-launcher-engine-$([guid]::NewGuid().ToString('N')).exe"
+& dotnet $Wix burn detach -acceptEula wix7 $setup.FullName -engine $engine
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $engine)) { throw 'Could not detach the setup .exe Burn engine.' }
+
 # Artifact Signing rotates its certificates daily across more than one intermediate, so each
 # file may chain through a different issuing CA; the publisher and root pin who signed it.
-$signed = @(foreach ($ours in $msi.FullName, $launcher,
-        (Join-Path $Build 'windows-installer-folder-picker\LauncherFolderPicker.CA.dll')) {
-    Assert-Signed $ours -Ours
-})
+try {
+    $signed = @(foreach ($ours in $setup.FullName, $engine, $msi.FullName, $launcher,
+            (Join-Path $Build 'packaging\windows-installer\ca\LauncherInstallFolder.CA.dll')) {
+        Assert-Signed $ours -Ours
+    })
+} finally {
+    Remove-Item -LiteralPath $engine -Force -ErrorAction SilentlyContinue
+}
+$signed[1].File = 'Burn engine (in the setup .exe)'
+
 $issuer = $signed[0].Issuer
 $runtimeOurs = @()
 foreach ($binary in Get-ChildItem -LiteralPath $image -Recurse -File -Include *.exe, *.dll) {
@@ -90,7 +104,8 @@ $record = [ordered]@{
     commit = $Commit
     signature_status = 'Valid'
     timestamped = $true
-    files = @(foreach ($file in @($msi)) {
+    # Same order as WINDOWS_SIGNED_INSTALLERS in launcher_release.py.
+    files = @(foreach ($file in @($setup, $msi)) {
         [ordered]@{
             name = $file.Name
             size = $file.Length
@@ -106,4 +121,4 @@ try {
 } finally {
     $stream.Dispose()
 }
-Write-Host "Verified the Windows MSI for $Version at $Commit signed by $Publisher ($issuer)."
+Write-Host "Verified the Windows setup .exe and MSI for $Version at $Commit signed by $Publisher ($issuer)."

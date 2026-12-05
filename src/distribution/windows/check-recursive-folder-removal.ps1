@@ -1,24 +1,18 @@
 # Copyright (C) 2026 The MegaMek Team. All Rights Reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# jpackage adds a WiX RemoveFolderEx row that deletes INSTALLDIR recursively when the
-# launcher is uninstalled, which an upgrade also does to the previous version. That
-# removes everything a player put in the launcher's folder, including installed games.
-# Windows Installer already removes the files it installed, so the recursive removal is
-# dropped. Launchers up to 0.14.43 still carry it in their own cached uninstall; the
-# DisableOldRecursiveRemoval custom action (ui.wxf) defuses it, and it must run before
-# RemoveExistingProducts, so run this after schedule-upgrade-removal.ps1.
+# The jpackage MSIs of launchers up to 0.14.43 delete INSTALLDIR recursively when
+# uninstalled, which an upgrade also does to the previous version. That removes everything
+# a player put in the launcher's folder, including installed games. The WiX 7 MSI must
+# never carry a recursive removal itself, and its DisableOldRecursiveRemoval custom action
+# (MegaMekLauncher.wxs) must defuse the old one before RemoveExistingProducts runs it and
+# stop setup if it cannot. This checks the built MSI read-only.
 param([Parameter(Mandatory = $true)][string]$Msi)
 
 $ErrorActionPreference = 'Stop'
 $installer = New-Object -ComObject WindowsInstaller.Installer
-$database = $installer.OpenDatabase($Msi, 1)
+$database = $installer.OpenDatabase($Msi, 0)
 try {
-    function Invoke-MsiStatement([string]$sql) {
-        $view = $database.OpenView($sql)
-        [void]$view.Execute($null)
-        [void]$view.Close()
-    }
     function Invoke-MsiQuery([string]$sql) {
         $view = $database.OpenView($sql)
         [void]$view.Execute($null)
@@ -40,13 +34,8 @@ try {
         return $rows[0][1]
     }
 
-    $removed = 0
-    if (Test-MsiTable 'WixRemoveFolderEx') {
-        $removed = (Invoke-MsiQuery "SELECT ``WixRemoveFolderEx``, ``InstallMode`` FROM ``WixRemoveFolderEx``").Count
-        Invoke-MsiStatement "DELETE FROM ``WixRemoveFolderEx``"
-        $database.Commit()
-        $left = (Invoke-MsiQuery "SELECT ``WixRemoveFolderEx``, ``InstallMode`` FROM ``WixRemoveFolderEx``").Count
-        if ($left -ne 0) { throw "WixRemoveFolderEx still has $left rows." }
+    foreach ($table in 'WixRemoveFolderEx', 'Wix4RemoveFolderEx') {
+        if (Test-MsiTable $table) { throw "$Msi has a $table table: setup must never remove a folder recursively." }
     }
 
     $disable = Get-ActionSequence 'DisableOldRecursiveRemoval'
@@ -59,7 +48,7 @@ try {
     if ($type.Count -ne 1 -or ($type[0][1] -band 0x40) -ne 0) {
         throw 'DisableOldRecursiveRemoval must stop setup when it fails.'
     }
-    Write-Output ("Removed $removed recursive folder removal rows; DisableOldRecursiveRemoval runs at " +
+    Write-Output ("No recursive folder removal; DisableOldRecursiveRemoval runs at " +
         "$disable, before RemoveExistingProducts ($removal).")
 } finally {
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($database)
