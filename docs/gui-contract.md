@@ -181,14 +181,18 @@ size tokens and does not alter the shared values; the only literal metrics left 
 and its artwork geometry, minimum widths, layout breakpoints and scroll increments, which the tokens
 do not yet describe.
 Scene transitions are painted by the launch curtain on the frame's glass pane. Started as the GUI,
-the launcher opens on the plain background. Once Home has loaded, an accent status line
+the launcher opens on the plain background. At once an accent status line
 (**MegaMek Launcher** *version* **// Link established**) and then **Welcome, Commander** in the
 condensed display face type above it, sharing its left edge, with a block cursor after the
-greeting and a muted rule drawing out under it from the left. The window then opens from a
+greeting and a muted rule drawing out under it from the left. The greeting holds until Home has
+loaded; if Home fails to load it opens at once, and if Home has not loaded after about 15 seconds
+the curtain gets out of the way without an opening or sweep, so neither ever plays over an
+unloaded page. The window then opens from a
 horizontal centre line with accent edges, an accent hex grid lighting up over the page just behind
 each edge and fading as the window opens. Once open, a leaning scan line sweeps once across the
 page from left to right in about 1.6 seconds, trailing lit hexes that fade behind it, and corner
-brackets close in on each Home launch button as the line passes it, hold, and fade; the page
+brackets close in on each Home launch button (or, on empty Home, on **Install latest** and **Use
+existing installation**) as the line passes it, hold, and fade; the page
 already takes clicks, hovers and keys during the
 sweep. Launching closes the window back to that line and shows the launch card described under
 launch below. The hex grid is drawn once per window size and theme and dropped when the curtain

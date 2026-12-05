@@ -145,6 +145,7 @@ public final class LauncherFrame extends JFrame {
     private java.awt.image.BufferedImage firstLaunchArtwork;
     private Throwable firstLaunchArtworkError;
     private FirstLaunchSplitButton firstLaunchSplitButton;
+    private JButton firstLaunchUseExisting;
     private FirstLaunchPanel firstLaunchPanel;
     private final List<HomeLaunchSplitButton> homeLaunchButtons =
             new java.util.ArrayList<>();
@@ -232,7 +233,7 @@ public final class LauncherFrame extends JFrame {
         content.setBorder(guiScale.padding("xxl", "xxl", "xl", "xxl"));
         setContentPane(content);
         setGlassPane(curtain);
-        curtain.setTargets(() -> homeLaunchButtons);
+        curtain.setTargets(this::curtainTargets);
         addWindowListener(new WindowAdapter() {
             @Override public void windowIconified(WindowEvent event) {
                 curtain.pause();
@@ -307,7 +308,7 @@ public final class LauncherFrame extends JFrame {
                 reload();
                 return;
             }
-            curtain.greet();
+            curtain.greet(I18n.getTextAt(BUNDLE, "LauncherFrame.welcomeCommander"));
         }
         showWindow();
     }
@@ -318,6 +319,16 @@ public final class LauncherFrame extends JFrame {
             fitWindowToScreen(getSize());
         }
         reload();
+    }
+
+    /** The Home actions the intro's scan locks onto: the launch buttons, or empty Home's two actions. */
+    private List<Component> curtainTargets() {
+        List<Component> targets = new ArrayList<>(homeLaunchButtons);
+        if (targets.isEmpty()) {
+            if (firstLaunchSplitButton != null) targets.add(firstLaunchSplitButton);
+            if (firstLaunchUseExisting != null) targets.add(firstLaunchUseExisting);
+        }
+        return targets;
     }
 
     private void showIfWaitingForHome() {
@@ -360,7 +371,7 @@ public final class LauncherFrame extends JFrame {
                 firstLaunchArtwork = loaded.artwork();
                 firstLaunchArtworkError = loaded.artworkError();
                 renderCurrentPage();
-                curtain.contentReady(I18n.getTextAt(BUNDLE, "LauncherFrame.welcomeCommander"));
+                curtain.contentReady();
                 showIfWaitingForHome();
                 if (firstLaunchArtworkError != null) {
                     recordErrorAsync("Loading first-launch artwork", firstLaunchArtworkError,
@@ -375,10 +386,13 @@ public final class LauncherFrame extends JFrame {
                 }
             } else {
                 renderLoadError(loaded.error());
-                curtain.contentReady("");
+                curtain.contentFailed();
                 showIfWaitingForHome();
             }
-        }, error -> showIfWaitingForHome());
+        }, error -> {
+            curtain.contentFailed();
+            showIfWaitingForHome();
+        });
     }
 
     private void renderHome() {
@@ -703,6 +717,7 @@ public final class LauncherFrame extends JFrame {
         useExisting.getAccessibleContext().setAccessibleDescription(
                 I18n.getTextAt(BUNDLE, "LauncherFrame.useExistingInstallationDescription"));
         useExisting.addActionListener(event -> chooseExisting());
+        firstLaunchUseExisting = useExisting;
         status.setText(transientHomeMessage != null && !transientHomeMessage.isBlank()
                 ? transientHomeMessage
                 : firstLaunchArtworkError == null
@@ -848,7 +863,7 @@ public final class LauncherFrame extends JFrame {
     /** Empty Home is narrow-safe only if its guidance wraps instead of clipping. */
     private static String wrappingStatus(String text) {
         String escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-        return "<html><div style='text-align:center'>" + escaped + "</div></html>";
+        return "<html><div style='text-align:left'>" + escaped + "</div></html>";
     }
 
     private boolean isCurrentEmptyFirstLaunch() {
@@ -884,6 +899,7 @@ public final class LauncherFrame extends JFrame {
             firstLaunchSplitButton.disposePopup();
             firstLaunchSplitButton = null;
         }
+        firstLaunchUseExisting = null;
         firstLaunchPanel = null;
     }
 
