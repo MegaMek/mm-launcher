@@ -30,72 +30,95 @@
 # affiliated with Microsoft.
 #
 
-"""Rebuild the setup bundle theme PNGs from the first-launch art and the
-launcher design tokens (dark MekBay palette).
+"""Rebuild the setup bundle theme images from MegaMek suite splash art and the
+launcher design tokens (dark palette).
 
 Run from the repository root with: python src/distribution/windows/bundle/generate_art.py
-Requires Pillow. Sizes are logical pixels of theme.xml at 100% scale.
+Requires Pillow. Sizes are logical pixels of theme.xml at 100% scale; the art
+strips are drawn at 2x so thmutil downscales them sharply on high-DPI screens.
 """
 
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 
 
 ROOT = Path(__file__).resolve().parents[4]
 DEST = Path(__file__).resolve().parent / "art"
-SOURCE = ROOT / "artwork" / "MekHQ_Load_spooky_uhd.webp"
+ARTWORK = ROOT / "artwork" / "setup"
 
 SURFACE_BASE = (0x0E, 0x13, 0x14)
 SURFACE_RAISED = (0x1C, 0x24, 0x26)
 SURFACE_INPUT = (0x1D, 0x24, 0x26)
 INVERSE = (0xF0, 0xF2, 0xEE)
 ACCENT = (0x82, 0xE2, 0xCE)
+DANGER = (0xF2, 0x77, 0x7A)
 BORDER_CONTROL = (0x6B, 0x77, 0x74)
 BORDER_SUBTLE = (0x2A, 0x31, 0x33)
 BORDER_STRONG = (0xE8, 0xF1, 0xEB)
 
-SIDE = (280, 450)
+STRIP = (342, 480)  # 340 of art plus the 2px edge
+SCALE = 2
 BUTTON = (136, 38)
+FRAME_WIDTH = 476
+TICK = 10
 
 DEST.mkdir(exist_ok=True)
 
 
 def save(image: Image.Image, name: str) -> None:
-    image.save(DEST / name, format="PNG", optimize=True)
+    if name.endswith(".jpg"):
+        image.save(DEST / name, format="JPEG", quality=88, optimize=True, progressive=False)
+    else:
+        image.save(DEST / name, format="PNG", optimize=True)
 
 
 def mix(a, b, t):
     return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
 
 
-with Image.open(SOURCE) as source:
-    art = source.convert("RGB")
+def strip(source: str, center: float, name: str, edge=ACCENT, failed=False) -> None:
+    """A full-height slice of a splash centred at `center` (0-1 across the
+    image), with the accent edge on its right."""
+    w, h = STRIP[0] * SCALE, STRIP[1] * SCALE
+    edge_w = 2 * SCALE
+    with Image.open(ARTWORK / source) as image:
+        art = image.convert("RGB")
+    crop_w = round(art.height * (w - edge_w) / h)
+    left = round((art.width - crop_w) * center)
+    slice_ = art.crop((left, 0, left + crop_w, art.height)).resize((w - edge_w, h), Image.Resampling.LANCZOS)
+    if failed:
+        slice_ = ImageEnhance.Brightness(ImageOps.grayscale(slice_).convert("RGB")).enhance(0.5)
+    out = Image.new("RGB", (w, h), edge)
+    out.paste(slice_, (0, 0))
+    save(out, name)
 
-# Full-height strip centered on the 'Mech, fading into the window surface on
-# the right and darkening toward the bottom like the launcher's hero panels.
-crop_w = round(art.height * SIDE[0] / SIDE[1])
-left = 555 - crop_w // 2
-side = art.crop((left, 0, left + crop_w, art.height)).resize(SIDE, Image.Resampling.LANCZOS)
-shade = Image.new("RGB", SIDE, SURFACE_BASE)
-mask = Image.new("L", SIDE, 0)
-pixels = mask.load()
-for y in range(SIDE[1]):
-    bottom = max(0.0, (y - SIDE[1] * 0.55) / (SIDE[1] * 0.45)) * 0.75
-    for x in range(SIDE[0]):
-        right = max(0.0, (x - (SIDE[0] - 70)) / 70)
-        pixels[x, y] = round(255 * min(1.0, max(bottom, right ** 1.6)))
-side = Image.composite(shade, side, mask)
-draw = ImageDraw.Draw(side)
-# Corner ticks, the suite's frame motif.
-for x0, y0, dx, dy in ((16, 16, 1, 1), (16, SIDE[1] - 17, 1, -1)):
-    draw.line((x0, y0, x0 + 18 * dx, y0), fill=ACCENT, width=2)
-    draw.line((x0, y0, x0, y0 + 18 * dy), fill=ACCENT, width=2)
-save(side, "side.png")
 
-# Short mint rule under the title.
-save(Image.new("RGB", (56, 3), ACCENT), "rule.png")
+strip("megamek_splash.webp", 0.22, "art-install.jpg")
+strip("mml_load.webp", 0.30, "art-progress.jpg")
+strip("mekhq_start.webp", 0.62, "art-success.jpg")
+strip("mekhq_load.webp", 0.55, "art-modify.jpg")
+strip("megamek_splash.webp", 0.22, "art-failure.jpg", edge=DANGER, failed=True)
 
+
+def frame_edge(bottom: bool) -> Image.Image:
+    """Top or bottom of the corner-ticked frame: a subtle rule with strong
+    corner ticks, 10px tall so the ticks run down (or up) the sides."""
+    image = Image.new("RGB", (FRAME_WIDTH, TICK), SURFACE_BASE)
+    draw = ImageDraw.Draw(image)
+    y = TICK - 1 if bottom else 0
+    draw.line((0, y, FRAME_WIDTH - 1, y), fill=BORDER_SUBTLE)
+    for x in (0, FRAME_WIDTH - 2):
+        draw.rectangle((x, 0, x + 1, TICK - 1), fill=BORDER_STRONG)
+    ty = (TICK - 2, TICK - 1) if bottom else (0, 1)
+    draw.rectangle((0, ty[0], TICK - 1, ty[1]), fill=BORDER_STRONG)
+    draw.rectangle((FRAME_WIDTH - TICK, ty[0], FRAME_WIDTH - 1, ty[1]), fill=BORDER_STRONG)
+    return image
+
+
+save(frame_edge(False), "frame-top.png")
+save(frame_edge(True), "frame-bottom.png")
+save(Image.new("RGB", (1, 4), BORDER_SUBTLE), "frame-side.png")
 
 def button(face, edge, ring=None, ticks=None):
     image = Image.new("RGB", BUTTON, face)

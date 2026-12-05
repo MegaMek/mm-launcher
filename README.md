@@ -81,7 +81,7 @@ folder before anything changes; a rejected folder is explained and setup ends wi
 existing installation, so the user runs setup again to choose another folder (the stock Burn UI
 cannot re-plan after a failed apply). Theme sources and art live in
 `src/distribution/windows/bundle` (`python src/distribution/windows/bundle/generate_art.py`
-regenerates the art). The chained MSI keeps its own WiX wizard for direct MSI use.
+regenerates the art from the MegaMek, MegaMekLab and MekHQ splash screens in `artwork/setup`). The chained MSI keeps its own WiX wizard for direct MSI use.
 `mm-launcher` remains the compatible internal CLI and Linux script name.
 Upgrades replace the older bundle and MSI (including the earlier jpackage-built MSI);
 rebuilding the same version does not allow a same-version reinstall. The upgrade

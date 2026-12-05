@@ -28,8 +28,14 @@
           LaunchTarget="[ProgramMenuFolder]MegaMek\MegaMek Launcher.lnk"/>
       <Payload Name="thm.xml" SourceFile="theme.xml"/>
       <Payload Name="thm.wxl" SourceFile="theme.wxl"/>
-      <Payload Name="side.png" SourceFile="art\side.png"/>
-      <Payload Name="rule.png" SourceFile="art\rule.png"/>
+      <Payload Name="art-install.jpg" SourceFile="art\art-install.jpg"/>
+      <Payload Name="art-progress.jpg" SourceFile="art\art-progress.jpg"/>
+      <Payload Name="art-success.jpg" SourceFile="art\art-success.jpg"/>
+      <Payload Name="art-modify.jpg" SourceFile="art\art-modify.jpg"/>
+      <Payload Name="art-failure.jpg" SourceFile="art\art-failure.jpg"/>
+      <Payload Name="frame-top.png" SourceFile="art\frame-top.png"/>
+      <Payload Name="frame-bottom.png" SourceFile="art\frame-bottom.png"/>
+      <Payload Name="frame-side.png" SourceFile="art\frame-side.png"/>
       <Payload Name="progress.png" SourceFile="art\progress.png"/>
       <Payload Name="primary.png" SourceFile="art\primary.png"/>
       <Payload Name="primary-hover.png" SourceFile="art\primary-hover.png"/>

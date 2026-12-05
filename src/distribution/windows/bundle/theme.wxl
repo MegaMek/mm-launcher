@@ -11,8 +11,8 @@
   <String Id="InstallVersion" Value="Version [WixBundleVersion]" />
   <String Id="ConfirmCancelMessage" Value="Are you sure you want to cancel?" />
   <String Id="ExecuteUpgradeRelatedBundleMessage" Value="Previous version" />
-  <String Id="HelpHeader" Value="Setup Help" />
-  <String Id="HelpText" Value="/install | /repair | /uninstall | /layout [directory] - installs, repairs, uninstalls or&#xA;   creates a complete local copy of the bundle in directory. Install is the default.&#xA;&#xA;/passive | /quiet -  displays minimal UI with no prompts or displays no UI and&#xA;   no prompts. By default UI and all prompts are displayed.&#xA;&#xA;/norestart   - suppress any attempts to restart. By default UI will prompt before restart.&#xA;/log log.txt - logs to a specific file. By default a log file is created in %TEMP%." />
+  <String Id="HelpHeader" Value="SETUP OPTIONS" />
+  <String Id="HelpText" Value="/install, /repair, /uninstall or /layout [directory]: installs, repairs, uninstalls, or copies the whole setup into directory. Install is the default.&#xA;&#xA;/passive shows progress without prompts. /quiet shows nothing.&#xA;&#xA;/norestart never restarts the computer.&#xA;&#xA;/log log.txt writes the log to log.txt instead of %TEMP%." />
   <String Id="HelpCloseButton" Value="&amp;CLOSE" />
   <String Id="InstallLicenseLinkText" Value="[WixBundleName] &lt;a href=&quot;#&quot;&gt;license terms&lt;/a&gt;." />
   <String Id="InstallAcceptCheckbox" Value="I &amp;agree to the license terms and conditions" />
@@ -55,7 +55,7 @@
   <String Id="FailureRepairHeader" Value="Repair Failed" />
   <String Id="FailureUninstallHeader" Value="UNINSTALL FAILED" />
   <String Id="FailureUnsafeUninstallHeader" Value="Uninstall Failed" />
-  <String Id="FailureHyperlinkLogText" Value="Setup could not finish. See the &lt;a href=&quot;#&quot;&gt;log file&lt;/a&gt; for details." />
+  <String Id="FailureHyperlinkLogText" Value="Setup could not finish. The &lt;a href=&quot;#&quot;&gt;log file&lt;/a&gt; has the details." />
   <String Id="FailureRestartText" Value="You must restart your computer to complete the rollback of the software." />
   <String Id="FailureRestartButton" Value="&amp;Restart" />
   <String Id="FailureCloseButton" Value="&amp;CLOSE" />
@@ -67,14 +67,18 @@
   <String Id="FilesInUseRetryButton" Value="&amp;Retry" />
   <String Id="FilesInUseIgnoreButton" Value="&amp;Ignore" />
   <String Id="FilesInUseExitButton" Value="E&amp;xit" />
-<String Id="Overline" Value="MEGAMEK SUITE" />
+  <String Id="Overline" Value="MEGAMEK SUITE · [WixBundleVersion]" />
   <String Id="InstallFolderLabel" Value="INSTALL FOLDER" />
   <String Id="InstallFolderButton" Value="C&amp;HANGE..." />
   <String Id="InstallFolderHint" Value="MegaMek programs can be installed anywhere with the launcher." />
   <String Id="DesktopShortcutCheckbox" Value="Create a desktop shortcut" />
-  <String Id="SuccessInstallText" Value="The installation has completed successfully, Commander." />
-  <String Id="ModifyText" Value="This version is already installed." />
+  <String Id="SuccessInstallText" Value="The launcher is installed. Launch it to download MegaMek, MegaMekLab and MekHQ." />
+  <String Id="SuccessUninstallText" Value="MegaMek Launcher has been removed from this computer." />
+  <String Id="SuccessRepairText" Value="The launcher's files have been restored." />
+  <String Id="ModifyText" Value="This version of the launcher is already installed. Repair restores its files, or uninstall removes it." />
   <String Id="ProgressText" Value="Installing MegaMek Launcher." />
+  <String Id="ProgressUninstallHeader" Value="REMOVING" />
+  <String Id="ProgressUninstallText" Value="Removing MegaMek Launcher." />
 </WixLocalization>
 
 
