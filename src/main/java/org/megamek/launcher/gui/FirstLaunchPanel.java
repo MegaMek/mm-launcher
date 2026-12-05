@@ -111,6 +111,41 @@ final class FirstLaunchPanel extends JPanel {
         controls.setBackground(PANEL);
         controls.setBorder(deckPadding(false));
         Font base = UIManager.getFont("Label.font");
+        status.setForeground(ACCENT);
+        status.setFont(scale.font(base, "small"));
+        status.setHorizontalAlignment(SwingConstants.LEFT);
+        status.setVerticalAlignment(SwingConstants.TOP);
+        status.setName("homeStatusLabel");
+        status.setVisible(true);
+        // Like managed Home's information line: top-left of the deck, always one line tall, so
+        // messages coming and going never move the actions. HTML guidance wraps to the deck
+        // width, so its height follows that width.
+        JPanel statusRow = new JPanel(new BorderLayout()) {
+            @Override public Dimension getPreferredSize() {
+                Insets row = getInsets();
+                Insets label = status.getInsets();
+                int height = status.getFontMetrics(status.getFont()).getHeight();
+                Object html = status.getClientProperty(BasicHTML.propertyKey);
+                Insets deck = controls.getInsets();
+                int width = controls.getWidth() - deck.left - deck.right - row.left - row.right;
+                if (html instanceof View view && width > 0) {
+                    view.setSize(Math.max(1, width - label.left - label.right), 0);
+                    height = Math.max(height, (int) Math.ceil(view.getPreferredSpan(View.Y_AXIS)));
+                }
+                return new Dimension(0, height + label.top + label.bottom + row.top + row.bottom);
+            }
+
+            @Override public Dimension getMaximumSize() {
+                return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+            }
+        };
+        statusRow.setName("homeStatusRow");
+        statusRow.setOpaque(false);
+        statusRow.setAlignmentX(CENTER_ALIGNMENT);
+        statusRow.setBorder(BorderFactory.createEmptyBorder(0, scale.space("md"),
+                scale.space("lg"), scale.space("md")));
+        statusRow.add(status, BorderLayout.CENTER);
+        controls.add(statusRow);
         verticalCenterBefore = flexibleSpace();
         controls.add(verticalCenterBefore);
         primaryAction = new JPanel(new BorderLayout());
@@ -139,38 +174,6 @@ final class FirstLaunchPanel extends JPanel {
         actionRow.setMaximumSize(actionRowMaximum());
         controls.add(actionRow);
         controls.add(Box.createVerticalStrut(scale.space("lg")));
-        status.setForeground(MUTED);
-        status.setFont(scale.font(base, "small"));
-        status.setHorizontalAlignment(SwingConstants.CENTER);
-        status.setAlignmentX(CENTER_ALIGNMENT);
-        status.setName("homeStatusLabel");
-        status.setVisible(true);
-        // Empty status takes no space; the content panel grows the deck when text arrives.
-        // HTML guidance wraps to the deck width, so its height follows that width.
-        JPanel statusRow = new JPanel(new BorderLayout()) {
-            @Override public Dimension getPreferredSize() {
-                int height = super.getPreferredSize().height;
-                Object html = status.getClientProperty(BasicHTML.propertyKey);
-                Insets deck = controls.getInsets();
-                int width = controls.getWidth() - deck.left - deck.right;
-                if (html instanceof View view && width > 0) {
-                    Insets label = status.getInsets();
-                    view.setSize(Math.max(1, width - label.left - label.right), 0);
-                    height = (int) Math.ceil(view.getPreferredSpan(View.Y_AXIS))
-                            + label.top + label.bottom;
-                }
-                return new Dimension(0, height);
-            }
-
-            @Override public Dimension getMaximumSize() {
-                return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
-            }
-        };
-        statusRow.setName("homeStatusRow");
-        statusRow.setOpaque(false);
-        statusRow.setAlignmentX(CENTER_ALIGNMENT);
-        statusRow.add(status, BorderLayout.CENTER);
-        controls.add(statusRow);
         if (links != null) {
             controls.add(Box.createVerticalStrut(scale.space("xl")));
             links.setAlignmentX(CENTER_ALIGNMENT);
