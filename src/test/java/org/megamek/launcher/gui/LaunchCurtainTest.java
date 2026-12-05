@@ -94,23 +94,23 @@ class LaunchCurtainTest {
     }
 
     @Test
-    void greetingWaitsForTheContentThenTypesAndOpens() throws Exception {
+    void greetingTypesAtOnceAndHoldsUntilTheContentIsReady() throws Exception {
         onEdt(() -> {
             LaunchCurtain curtain = curtain();
-            curtain.greet();
+            curtain.greet("Welcome, Commander");
             assertEquals(LaunchCurtain.Phase.GREETING, curtain.phase());
             assertTrue(curtain.isVisible());
+            assertEquals("Welcome, Commander", curtain.getAccessibleContext().getAccessibleName(),
+                    "the greeting shows while Home is still loading");
 
-            advance(LaunchCurtain.GREETING_MAX_WAIT - 1, curtain);
-            assertEquals(LaunchCurtain.Phase.GREETING, curtain.phase(), "still waiting for Home");
-            curtain.contentReady("Welcome, Commander");
+            advance(LaunchCurtain.GREETING_END + 2_000, curtain);
             paint(curtain);
-            // The dark beat has long passed, so typing starts at once.
-            long typing = LaunchCurtain.GREETING_END - LaunchCurtain.TEXT_START;
-            advance(typing - 1, curtain);
-            assertEquals(LaunchCurtain.Phase.GREETING, curtain.phase(), "the greeting finishes first");
+            assertEquals(LaunchCurtain.Phase.GREETING, curtain.phase(),
+                    "the window never opens on a page that has not loaded");
+            curtain.contentReady();
             advance(1, curtain);
-            assertEquals(LaunchCurtain.Phase.OPENING, curtain.phase());
+            assertEquals(LaunchCurtain.Phase.OPENING, curtain.phase(),
+                    "a greeting that has already typed opens as soon as Home is ready");
             paint(curtain);
             advance(5_000, curtain);
             assertEquals(LaunchCurtain.Phase.SHIMMER, curtain.phase());
@@ -127,14 +127,46 @@ class LaunchCurtainTest {
     }
 
     @Test
-    void greetingOpensAnywayWhenTheContentNeverArrives() throws Exception {
+    void greetingFinishesTypingBeforeOpeningOnContentThatLoadedQuickly() throws Exception {
         onEdt(() -> {
             LaunchCurtain curtain = curtain();
-            curtain.greet();
-            advance(LaunchCurtain.GREETING_MAX_WAIT, curtain);
+            curtain.greet("Welcome, Commander");
+            advance(100, curtain);
+            curtain.contentReady();
+            advance(LaunchCurtain.GREETING_END - 101, curtain);
+            assertEquals(LaunchCurtain.Phase.GREETING, curtain.phase(), "the greeting finishes first");
+            advance(1, curtain);
             assertEquals(LaunchCurtain.Phase.OPENING, curtain.phase());
-            curtain.contentReady("Welcome, Commander");
-            assertEquals(LaunchCurtain.Phase.OPENING, curtain.phase(), "a late load changes nothing");
+            curtain.hideCurtain();
+        });
+    }
+
+    @Test
+    void greetingGetsOutOfTheWayWhenTheContentNeverArrives() throws Exception {
+        onEdt(() -> {
+            LaunchCurtain curtain = curtain();
+            curtain.greet("Welcome, Commander");
+            advance(LaunchCurtain.GREETING_MAX_WAIT - 1, curtain);
+            assertEquals(LaunchCurtain.Phase.GREETING, curtain.phase(), "still waiting for Home");
+            advance(1, curtain);
+            assertEquals(LaunchCurtain.Phase.HIDDEN, curtain.phase(),
+                    "no opening or scan plays over a page that never loaded");
+            assertFalse(curtain.isVisible());
+            curtain.contentReady();
+            assertEquals(LaunchCurtain.Phase.HIDDEN, curtain.phase(), "a late load changes nothing");
+        });
+    }
+
+    @Test
+    void aFailedLoadOpensTheGreetingAtOnce() throws Exception {
+        onEdt(() -> {
+            LaunchCurtain curtain = curtain();
+            curtain.contentFailed();
+            assertEquals(LaunchCurtain.Phase.HIDDEN, curtain.phase(), "nothing to open when hidden");
+            curtain.greet("Welcome, Commander");
+            advance(200, curtain);
+            curtain.contentFailed();
+            assertEquals(LaunchCurtain.Phase.OPENING, curtain.phase());
             curtain.hideCurtain();
         });
     }
@@ -245,7 +277,7 @@ class LaunchCurtainTest {
     void contentReadyOutsideTheGreetingAndRevealWhileHiddenDoNothing() throws Exception {
         onEdt(() -> {
             LaunchCurtain curtain = curtain();
-            curtain.contentReady("Welcome, Commander");
+            curtain.contentReady();
             curtain.reveal();
             assertEquals(LaunchCurtain.Phase.HIDDEN, curtain.phase());
             assertFalse(curtain.isVisible());
@@ -258,8 +290,8 @@ class LaunchCurtainTest {
         onEdt(() -> {
             LaunchCurtain curtain = curtain();
             curtain.setIntro(false);
-            curtain.greet();
-            curtain.contentReady("Welcome, Commander");
+            curtain.greet("Welcome, Commander");
+            curtain.contentReady();
             assertEquals(LaunchCurtain.Phase.HIDDEN, curtain.phase(), "no greeting");
             assertFalse(curtain.isVisible());
 
@@ -282,8 +314,8 @@ class LaunchCurtainTest {
             curtain.whenUncovered(() -> ran.add("hidden"));
             assertEquals(List.of("hidden"), ran, "nothing covers the content, so it runs at once");
 
-            curtain.greet();
-            curtain.contentReady("Welcome, Commander");
+            curtain.greet("Welcome, Commander");
+            curtain.contentReady();
             curtain.whenUncovered(() -> ran.add("first"));
             curtain.whenUncovered(() -> ran.add("second"));
             advance(LaunchCurtain.GREETING_END, curtain);
@@ -310,7 +342,7 @@ class LaunchCurtainTest {
         List<String> ran = new java.util.concurrent.CopyOnWriteArrayList<>();
         onEdt(() -> {
             LaunchCurtain curtain = curtain();
-            curtain.greet();
+            curtain.greet("Welcome, Commander");
             curtain.whenUncovered(() -> ran.add("late"));
             curtain.hideCurtain();
             assertEquals(List.of(), ran, "the actions wait for the frame after the hide");
@@ -326,10 +358,10 @@ class LaunchCurtainTest {
         onEdt(() -> {
             LaunchCurtain curtain = curtain();
             held[0] = curtain;
-            curtain.greet();
+            curtain.greet("Welcome, Commander");
             curtain.whenUncovered(() -> ran.add("first"));
             curtain.hideCurtain();
-            curtain.greet();
+            curtain.greet("Welcome, Commander");
             curtain.whenUncovered(() -> ran.add("second"));
         });
         onEdt(() -> {

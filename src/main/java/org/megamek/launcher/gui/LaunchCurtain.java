@@ -119,8 +119,8 @@ final class LaunchCurtain extends JComponent {
     static final int GREETING_TYPING = 1000;
     /** When the typed greeting, having held, gives way to the opening. */
     static final int GREETING_END = 2700;
-    /** The longest the greeting waits for the home screen before opening anyway. */
-    static final int GREETING_MAX_WAIT = 4000;
+    /** The longest the greeting waits for the home screen before getting out of the way. */
+    static final int GREETING_MAX_WAIT = 15_000;
     /** How long after the text starts the cursor shows. */
     private static final int CURSOR_DELAY = 500;
     static final int CURSOR_BLINK = 333;
@@ -337,37 +337,37 @@ final class LaunchCurtain extends JComponent {
     }
 
     /**
-     * Covers the window with the background colour and waits for {@link #contentReady(String)} to
-     * type the greeting and open on the content.
+     * Covers the window with the background colour and types {@code text} at once, then holds it
+     * until {@link #contentReady()} so the window never opens on a page that has not loaded.
      */
-    void greet() {
+    void greet(String text) {
         if (TokenMotion.isReduced() || !intro) {
             return;
         }
-        greeting = "";
+        greeting = text == null ? "" : text;
+        getAccessibleContext().setAccessibleName(greeting);
         contentReady = false;
         start(Phase.GREETING);
     }
 
     /**
-     * The content underneath is ready: a waiting greeting types {@code text}, holds and opens on
-     * it. A blank text opens at once.
+     * The content underneath is ready: a greeting that has finished typing opens on it at once,
+     * otherwise once it has typed and held.
      */
-    void contentReady(String text) {
+    void contentReady() {
         if (phase != Phase.GREETING || contentReady) {
             return;
         }
         contentReady = true;
-        if (text == null || text.isBlank()) {
-            reveal();
+    }
+
+    /** The content underneath could not load: a waiting greeting opens on what is there at once. */
+    void contentFailed() {
+        if (phase != Phase.GREETING) {
             return;
         }
-        greeting = text;
-        getAccessibleContext().setAccessibleName(text);
-        // Keep whatever is left of the dark beat, then type from the start.
-        long now = clock.getAsLong();
-        phaseStart = now - Math.min(now - phaseStart, TEXT_START);
-        repaintGreeting();
+        contentReady = true;
+        reveal();
     }
 
     /** Opens on the content from the centre line, if the curtain covers it. */
@@ -539,8 +539,13 @@ final class LaunchCurtain extends JComponent {
         long elapsed = elapsed();
         switch (phase) {
             case GREETING -> {
-                if (contentReady ? elapsed >= GREETING_END : elapsed >= GREETING_MAX_WAIT) {
+                if (contentReady && elapsed >= GREETING_END) {
                     start(Phase.OPENING);
+                    return;
+                }
+                if (elapsed >= GREETING_MAX_WAIT) {
+                    // Opening and scanning a page that never loaded shows only an empty window.
+                    hideCurtain();
                     return;
                 }
                 repaintGreeting();
@@ -980,6 +985,8 @@ final class LaunchCurtain extends JComponent {
         if (root == null || width <= 0 || height <= 0) {
             return;
         }
+        // A page rendered moments ago may still wait for its layout; print it laid out.
+        root.validate();
         GraphicsConfiguration config = getGraphicsConfiguration();
         AffineTransform device = config != null ? config.getDefaultTransform()
                 : new AffineTransform();

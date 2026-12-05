@@ -37,8 +37,10 @@ Experimental, which is only for testers who opt in through Settings. Empty Home 
 **Settings** button with the community links on its right, as on managed Home, so testers can opt
 in before anything is installed.
 The disabled button already communicates loading, so Home does not repeat a `Checking…` message.
-The message row takes no space while empty, so Home stays compact; when text does appear the deck
-grows to fit it instead of adding a scroll bar.
+The message row sits at the top left of the controls deck, like managed Home's information row,
+and always reserves one line, so short messages such as **Launcher is up to date.** come and go
+without moving the actions; only long guidance that wraps grows the deck, instead of adding a
+scroll bar.
 
 One display-only worker discovers bounded complete suite records and resolves the three Core
 choices, or all six when Experimental is shown, with explicit unavailability per channel and

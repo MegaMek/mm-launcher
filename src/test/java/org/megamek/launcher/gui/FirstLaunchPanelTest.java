@@ -53,6 +53,7 @@ import javax.swing.UIManager;
 import javax.accessibility.AccessibleRole;
 import java.awt.Component;
 import java.awt.Container;
+import java.awt.Dimension;
 import java.awt.Graphics2D;
 import java.awt.GraphicsEnvironment;
 import java.awt.Insets;
@@ -264,13 +265,51 @@ class FirstLaunchPanelTest {
             assertNull(findComponent(panel, "homeTitle"));
             assertTrue(status.isVisible());
             assertEquals("", status.getText());
-            assertEquals(SwingConstants.CENTER, status.getHorizontalAlignment());
-            assertEquals(Component.CENTER_ALIGNMENT, status.getAlignmentX());
+            assertEquals(SwingConstants.LEFT, status.getHorizontalAlignment());
+            Rectangle statusBounds = SwingUtilities.convertRectangle(status.getParent(),
+                    status.getBounds(), panel);
+            assertTrue(statusBounds.y + statusBounds.height <= buttonBounds.y,
+                    "the message row sits above the actions, like managed Home's information line");
+            assertTrue(statusBounds.x < buttonBounds.x, "the message row starts at the deck's left");
             List<String> labels = new ArrayList<>();
             collectLabels(panel, labels);
             for (String removed : List.of("review", "all three", "stay where", "approval",
                     "Get the current", "MEGAMEK SUITE")) {
                 assertTrue(labels.stream().noneMatch(text -> text.contains(removed)), removed);
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void statusMessagesComingAndGoingNeverMoveTheActions() throws Exception {
+        BufferedImage artwork = FirstLaunchPanel.loadArtwork();
+        onEdt(() -> {
+            JLabel status = new JLabel("");
+            FirstLaunchSplitButton download = new FirstLaunchSplitButton(GuiScale.DEFAULT,
+                    () -> {}, key -> {}, () -> {});
+            FirstLaunchPanel panel = new FirstLaunchPanel(artwork, GuiScale.DEFAULT, download,
+                    new FirstLaunchButton("Use existing installation", "useExistingCopyButton",
+                            false, GuiScale.DEFAULT),
+                    status);
+            for (Dimension size : List.of(new Dimension(1180, 760), new Dimension(680, 470))) {
+                panel.setSize(size);
+                status.setText("");
+                invalidateTree(panel);
+                layout(panel);
+                invalidateTree(panel);
+                layout(panel);
+                Rectangle empty = SwingUtilities.convertRectangle(download.getParent(),
+                        download.getBounds(), panel);
+                for (String text : List.of("Checking launcher release…", "Launcher is up to date.")) {
+                    status.setText(text);
+                    invalidateTree(panel);
+                    layout(panel);
+                    invalidateTree(panel);
+                    layout(panel);
+                    assertEquals(empty, SwingUtilities.convertRectangle(download.getParent(),
+                            download.getBounds(), panel), size + ": " + text);
+                }
             }
             return null;
         });
