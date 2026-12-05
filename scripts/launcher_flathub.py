@@ -3,19 +3,33 @@
 """Fills offline-repository/ from flathub/gradle-sources.json, as flatpak-builder does on Flathub.
 
 CI uses this to prove that stageFlathub builds offline from exactly the listed artifacts.
+With --regenerate it instead rewrites flathub/gradle-sources.json, retrying when a Maven
+repository could not be reached so that a rate-limited run never writes a partial list.
 """
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 REPOSITORY = "offline-repository"
 ALLOWED_HOSTS = ("https://repo.maven.apache.org/", "https://plugins.gradle.org/")
+GENERATE = ["-I", "flathub/sources.init.gradle.kts", "flatpakGradleGenerator", "--rerun",
+            "--no-configuration-cache", "--console=plain"]
+# The generator logs every miss and carries on, writing whatever it did fetch.
+FAILED_DOWNLOAD = re.compile(r"Failed to download (\S+) after \d+ attempt\(s\): (.*)")
+# Misses every run has: artifacts without Gradle module metadata, and a POM property the
+# generator cannot resolve. Anything else means the list may be missing entries.
+EXPECTED_MISS = re.compile(r"HTTP 404\s*$|Illegal character in path")
+REGENERATE_ATTEMPTS = 3
+REGENERATE_WAIT_SECONDS = 30
 
 
 class SourcesError(Exception):
@@ -89,12 +103,55 @@ def download(sources_file, root, fetcher=fetch):
     return count
 
 
+def unreachable(output):
+    """The downloads in the generator's output that failed for a reason a retry could fix."""
+    return [(url, reason.strip()) for url, reason in FAILED_DOWNLOAD.findall(output)
+            if not EXPECTED_MISS.search(reason)]
+
+
+def run_generator(root="."):
+    wrapper = Path(root, "gradlew.bat" if os.name == "nt" else "gradlew").resolve()
+    process = subprocess.Popen([str(wrapper), *GENERATE], cwd=root, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                               errors="replace")
+    lines = []
+    for line in process.stdout:
+        print(line, end="", flush=True)
+        lines.append(line)
+    return process.wait(), "".join(lines)
+
+
+def regenerate(runner=run_generator, sleep=time.sleep, attempts=REGENERATE_ATTEMPTS,
+               wait=REGENERATE_WAIT_SECONDS):
+    for attempt in range(1, attempts + 1):
+        status, output = runner()
+        if status != 0:
+            raise SourcesError(f"the generator failed with exit code {status}")
+        missed = unreachable(output)
+        if not missed:
+            return attempt
+        if attempt < attempts:
+            print(f"{len(missed)} downloads failed (for example {missed[0][0]}: {missed[0][1]}); "
+                  f"retrying in {wait * attempt} s", file=sys.stderr, flush=True)
+            sleep(wait * attempt)
+    listed = "\n".join(f"  {url}: {reason}" for url, reason in missed)
+    raise SourcesError(
+        f"Maven repositories stayed unreachable after {attempts} attempts, so "
+        f"flathub/gradle-sources.json would be incomplete. Rerun later. Failed downloads:\n{listed}")
+
+
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sources", default="flathub/gradle-sources.json")
     parser.add_argument("--root", default=".", help="folder that receives offline-repository/")
+    parser.add_argument("--regenerate", action="store_true",
+                        help="rewrite flathub/gradle-sources.json instead of downloading it")
     options = parser.parse_args(arguments)
     try:
+        if options.regenerate:
+            attempts = regenerate(lambda: run_generator(options.root))
+            print(f"flathub/gradle-sources.json regenerated in {attempts} attempt(s)")
+            return 0
         count = download(options.sources, options.root)
     except SourcesError as error:
         print(f"error: {error}", file=sys.stderr)

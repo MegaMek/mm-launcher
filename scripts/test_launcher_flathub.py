@@ -83,5 +83,57 @@ class FlathubSourcesTest(unittest.TestCase):
         self.assertTrue(list(flathub.entries(committed)))
 
 
+EXPECTED_MISSES = """\
+Failed to download https://plugins.gradle.org/m2/x/y/1/y-1.module after 1 attempt(s): HTTP 404
+Failed to download https://plugins.gradle.org/m2/xmlpull/xmlpull/${version.xmlpull}/xmlpull-${version.xmlpull}.pom after 3 attempt(s): Illegal character in path at index 47: https://plugins.gradle.org/m2/xmlpull/xmlpull/${version.xmlpull}/xmlpull-${version.xmlpull}.pom
+BUILD SUCCESSFUL in 20s
+"""
+RATE_LIMITED = EXPECTED_MISSES + (
+    "Failed to download https://repo.maven.apache.org/maven2/a/b/1/b-1.pom "
+    "after 3 attempt(s): HTTP 429\n")
+
+
+class RegenerateSourcesTest(unittest.TestCase):
+    def setUp(self):
+        self.slept = []
+
+    def regenerate(self, *outputs):
+        runs = iter(outputs)
+        return flathub.regenerate(lambda: next(runs), self.slept.append, attempts=3, wait=30)
+
+    def test_misses_every_run_has_are_not_failures(self):
+        self.assertEqual([], flathub.unreachable(EXPECTED_MISSES))
+        self.assertEqual(1, self.regenerate((0, EXPECTED_MISSES)))
+        self.assertEqual([], self.slept)
+
+    def test_reports_rate_limits_server_errors_and_timeouts(self):
+        output = RATE_LIMITED + (
+            "Failed to download https://repo.maven.apache.org/maven2/c/d/1/d-1.jar "
+            "after 3 attempt(s): HTTP 503\n"
+            "Failed to download https://plugins.gradle.org/m2/e/f/1/f-1.pom "
+            "after 3 attempt(s): Connect timed out\n")
+        self.assertEqual([
+            ("https://repo.maven.apache.org/maven2/a/b/1/b-1.pom", "HTTP 429"),
+            ("https://repo.maven.apache.org/maven2/c/d/1/d-1.jar", "HTTP 503"),
+            ("https://plugins.gradle.org/m2/e/f/1/f-1.pom", "Connect timed out"),
+        ], flathub.unreachable(output))
+
+    def test_retries_with_growing_waits_until_every_download_succeeds(self):
+        self.assertEqual(3, self.regenerate((0, RATE_LIMITED), (0, RATE_LIMITED),
+                                            (0, EXPECTED_MISSES)))
+        self.assertEqual([30, 60], self.slept)
+
+    def test_fails_naming_the_unreachable_artifacts_instead_of_a_stale_list(self):
+        with self.assertRaisesRegex(flathub.SourcesError,
+                                    r"unreachable after 3 attempts[\s\S]*b-1\.pom: HTTP 429"):
+            self.regenerate((0, RATE_LIMITED), (0, RATE_LIMITED), (0, RATE_LIMITED))
+        self.assertEqual([30, 60], self.slept)
+
+    def test_a_failing_generator_is_not_retried(self):
+        with self.assertRaisesRegex(flathub.SourcesError, "exit code 1"):
+            self.regenerate((1, RATE_LIMITED))
+        self.assertEqual([], self.slept)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -72,7 +72,10 @@ jobs:
         if: matrix.id == 'linux-x64'
         shell: bash
         run: |
-          ./gradlew -I flathub/sources.init.gradle.kts flatpakGradleGenerator --no-configuration-cache
+          python3 -B scripts/launcher_flathub.py --regenerate || {
+            echo "::error::Could not regenerate flathub/gradle-sources.json; the log above names the cause. A Maven rate limit clears on a rerun."
+            exit 1
+          }
           git diff --exit-code -- flathub/gradle-sources.json || {
             echo "::error::flathub/gradle-sources.json is stale. Regenerate it with the command in flathub/sources.init.gradle.kts and commit it."
             exit 1

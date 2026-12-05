@@ -468,8 +468,12 @@ offline build fails. Releases that keep their dependencies don't.
 After changing a plugin or dependency, regenerate the file and commit it:
 
 ```bash
-./gradlew -I flathub/sources.init.gradle.kts flatpakGradleGenerator --no-configuration-cache
+python3 scripts/launcher_flathub.py --regenerate
 ```
+
+This runs `./gradlew -I flathub/sources.init.gradle.kts flatpakGradleGenerator`. The generator
+logs a failed download and carries on, so a rate-limited run would write an incomplete list; the
+script retries such runs and fails, naming the artifacts, if the repositories stay unreachable.
 
 The **Launcher Flathub readiness** workflow runs on x64 and arm64, the architectures Flathub builds.
 It fails if `gradle-sources.json` is stale, downloads only the listed artifacts with
