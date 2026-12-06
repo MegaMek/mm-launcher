@@ -128,7 +128,7 @@ class PackageDownloadRetryTest {
     }
 
     @Test
-    void retriesAreUsedUpOnlyByFailuresThatReceiveNothing() throws Exception {
+    void retriesAreUsedUpOnlyByFailuresThatGetNoFurther() throws Exception {
         byte[] archive = packageArchive();
         int chunk = (archive.length + 7) / 8;
         List<PackageResponse> responses = new ArrayList<>();
@@ -147,6 +147,48 @@ class PackageDownloadRetryTest {
         assertTrue(pauses.size() > VerifiedPackageFetcher.RETRY_DELAYS.size());
         assertTrue(pauses.stream().allMatch(Duration.ofSeconds(2)::equals),
                 "each interruption after progress waits the shortest time again: " + pauses);
+    }
+
+    @Test
+    void resetAfterTheLastByteIsVerifiedInsteadOfRetried() throws Exception {
+        byte[] archive = packageArchive();
+        PackageServer server = new PackageServer(metadata(archive, true),
+                offset -> part(archive, offset, archive.length, true));
+
+        try (VerifiedPackageFetcher.Workspace workspace = fetcher(server).fetch(
+                OfficialRepository.MEGAMEK, "v2", temp, ".reset-at-end-", quiet())) {
+            assertArrayEquals(archive, Files.readAllBytes(workspace.staging().resolve("package.tar.gz")));
+        }
+        assertEquals(List.of(0L), server.offsets, "no unsatisfiable range is requested");
+        assertEquals(List.of(), pauses);
+    }
+
+    @Test
+    void restartsThatFailAtTheSamePlaceRunOutOfRetries() throws Exception {
+        byte[] archive = packageArchive();
+        int half = archive.length / 2;
+        int attempts = VerifiedPackageFetcher.RETRY_DELAYS.size() + 1;
+        List<PackageResponse> digestless = new ArrayList<>();
+        List<PackageResponse> rangeIgnored = new ArrayList<>();
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            digestless.add(offset -> part(archive, offset, half));
+            rangeIgnored.add(offset -> part(archive, 0, half));
+        }
+
+        PackageServer whole = new PackageServer(metadata(archive, false),
+                digestless.toArray(PackageResponse[]::new));
+        IOException error = assertThrows(IOException.class, () -> fetcher(whole).fetch(
+                OfficialRepository.MEGAMEK, "v2", temp, ".same-prefix-", quiet()));
+        assertEquals(RESET, error.getMessage());
+        assertEquals(VerifiedPackageFetcher.RETRY_DELAYS, pauses);
+        assertEquals(attempts, whole.offsets.size());
+
+        pauses.clear();
+        PackageServer ignoring = new PackageServer(metadata(archive, true),
+                rangeIgnored.toArray(PackageResponse[]::new));
+        assertThrows(IOException.class, () -> fetcher(ignoring).fetch(
+                OfficialRepository.MEGAMEK, "v2", temp, ".range-ignored-", quiet()));
+        assertEquals(VerifiedPackageFetcher.RETRY_DELAYS, pauses);
     }
 
     @Test
@@ -231,6 +273,11 @@ class PackageDownloadRetryTest {
 
     /** Serves bytes {@code offset..stopAt} of the archive and then fails like a reset stream. */
     private static ReleaseTransport.Response part(byte[] archive, long offset, int stopAt) {
+        return part(archive, offset, stopAt, stopAt < archive.length);
+    }
+
+    private static ReleaseTransport.Response part(byte[] archive, long offset, int stopAt,
+                                                  boolean reset) {
         int from = (int) offset;
         Map<String, List<String>> headers = from == 0
                 ? headers("content-length", Integer.toString(archive.length))
@@ -242,7 +289,7 @@ class PackageDownloadRetryTest {
                     @Override
                     public synchronized int read(byte[] buffer, int at, int length) {
                         int count = super.read(buffer, at, length);
-                        if (count < 0 && stopAt < archive.length) throw new ResetError();
+                        if (count < 0 && reset) throw new ResetError();
                         return count;
                     }
                 });

@@ -21,11 +21,13 @@ asset URL. At most five redirects are followed, only to a small fixed set of HTT
 hosts, with no userinfo, custom port, fragment, cookies, or credentials. Signed redirect URLs are
 never printed. Connection and request limits apply, and a read that receives nothing for 90 seconds
 fails that transfer. A transfer that fails on the network (an error, a stalled read or a 5xx response)
-is requested again after 2, 5, 15, 30 and 60 seconds; only failures in a row that receive no new bytes
-use up those retries, so slow downloads have no overall time limit and can be cancelled at any time.
+is requested again after 2, 5, 15, 30 and 60 seconds; only failures that get no further into the
+package than any earlier attempt use up those retries, so slow downloads have no overall time limit and
+can be cancelled at any time.
 When the asset has a valid published SHA-256 the new request asks for the remaining bytes with an
 HTTP `Range` and must get exactly that `Content-Range` back; a source that answers with the whole
-package starts the file again. Without a published SHA-256 every retry starts from the first byte.
+package starts the file again. A transfer that fails after its last byte is verified rather than
+retried. Without a published SHA-256 every retry starts from the first byte.
 Downloads stream to an
 operation-owned file, are capped at 2 GiB, report typed byte progress coalesced by the GUI, and must
 exactly match metadata size before extraction. A valid published SHA-256 is enforced when present;

@@ -73,9 +73,10 @@ public final class VerifiedPackageFetcher {
     private static final String BUNDLE = "org.megamek.launcher.services";
     private static final int MAX_REDIRECTS = 5;
     private static final String PACKAGE_ACCEPT = "application/octet-stream";
-    // Waits before each new request after a transfer is interrupted. Only failures in a row that
-    // receive no new bytes use them up, so a long download on a slow, flaky connection can survive
-    // any number of separate interruptions while a source that stays down fails in about two minutes.
+    // Waits before each new request after a transfer is interrupted. Only failures that get no
+    // further into the package than before use them up, so a long download on a slow, flaky
+    // connection can survive any number of separate interruptions while a source that stays down
+    // fails in about two minutes.
     static final List<Duration> RETRY_DELAYS = List.of(Duration.ofSeconds(2),
             Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofSeconds(30),
             Duration.ofSeconds(60));
@@ -380,16 +381,27 @@ public final class VerifiedPackageFetcher {
         try (FileChannel file = FileChannel.open(output, StandardOpenOption.CREATE_NEW,
                 StandardOpenOption.WRITE)) {
             List<IOException> interruptions = new ArrayList<>();
+            long furthest = 0;
             while (true) {
-                Attempt attempt = new Attempt();
                 try {
-                    transfer(asset, file, digest, context, attempt);
+                    transfer(asset, file, digest, context);
                     count = file.position();
                     break;
                 } catch (TransferInterruptedException interrupted) {
                     IOException cause = interrupted.original();
                     long reached = file.position();
-                    if (attempt.received > 0) interruptions.clear();
+                    // Every byte arrived and only the end of the stream failed: asking for the
+                    // rest would be an unsatisfiable range, and the published digest decides.
+                    if (resumable && reached == asset.size()) {
+                        count = reached;
+                        break;
+                    }
+                    // Only getting further than ever before renews the retries; a transfer that
+                    // restarts and fails at the same place again must still run out of them.
+                    if (reached > furthest) {
+                        furthest = reached;
+                        interruptions.clear();
+                    }
                     if (interruptions.size() >= RETRY_DELAYS.size()) {
                         for (IOException earlier : interruptions) cause.addSuppressed(earlier);
                         throw cause;
@@ -432,8 +444,7 @@ public final class VerifiedPackageFetcher {
      * partial file.
      */
     private void transfer(ReleaseCatalog.Asset asset, FileChannel file, MessageDigest digest,
-                          OperationContext context, Attempt attempt)
-            throws IOException, InterruptedException {
+                          OperationContext context) throws IOException, InterruptedException {
         long offset = file.position();
         try (ReleaseTransport.Response response = openDownload(asset.url(), context, offset)) {
             if (response.status() == 206) {
@@ -464,7 +475,6 @@ public final class VerifiedPackageFetcher {
                     ByteBuffer bytes = ByteBuffer.wrap(buffer, 0, read);
                     while (bytes.hasRemaining()) file.write(bytes);
                     count += read;
-                    attempt.received += read;
                     context.progress(OperationPhase.DOWNLOAD, count, asset.size(),
                             ProgressUnit.BYTES, LocalizedText.of(BUNDLE,
                         "VerifiedPackageFetcher.downloaded", String.valueOf(count),
@@ -478,11 +488,6 @@ public final class VerifiedPackageFetcher {
         file.truncate(0);
         file.position(0);
         digest.reset();
-    }
-
-    /** What one request delivered, kept when it fails partway. */
-    private static final class Attempt {
-        private long received;
     }
 
     /** A network failure that a new request may get past, unlike a failed integrity check. */
