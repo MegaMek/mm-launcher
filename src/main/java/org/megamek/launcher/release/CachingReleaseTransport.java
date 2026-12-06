@@ -106,6 +106,13 @@ public final class CachingReleaseTransport implements ReleaseTransport {
         return get(uri, accept, true);
     }
 
+    @Override
+    public Response getFrom(URI uri, String accept, long offset)
+            throws IOException, InterruptedException {
+        if (!isApi(uri)) return delegate.getFrom(uri, accept, offset);
+        return get(uri, accept);
+    }
+
     /**
      * Skips reading the cache but still refreshes it and honours a rate-limit refusal, so release
      * revalidation sees current GitHub metadata without bypassing the cooldown.
