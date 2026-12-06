@@ -55,11 +55,25 @@ public final class JavaReleaseTransport implements ReleaseTransport {
 
     @Override
     public Response get(URI uri, String accept) throws IOException, InterruptedException {
+        return send(uri, accept, 0);
+    }
+
+    @Override
+    public Response getFrom(URI uri, String accept, long offset)
+            throws IOException, InterruptedException {
+        if (offset < 0) throw new IllegalArgumentException("offset must not be negative");
+        return send(uri, accept, offset);
+    }
+
+    private Response send(URI uri, String accept, long offset)
+            throws IOException, InterruptedException {
         Duration requestTimeout = "application/octet-stream".equals(accept)
                 ? Duration.ofMinutes(30) : Duration.ofSeconds(45);
-        HttpRequest request = HttpRequest.newBuilder(uri).timeout(requestTimeout)
+        HttpRequest.Builder builder = HttpRequest.newBuilder(uri).timeout(requestTimeout)
                 .header("Accept", accept).header("User-Agent", "mm-launcher-prototype")
-                .header("X-GitHub-Api-Version", "2022-11-28").GET().build();
+                .header("X-GitHub-Api-Version", "2022-11-28");
+        if (offset > 0) builder.header("Range", "bytes=" + offset + "-");
+        HttpRequest request = builder.GET().build();
         HttpResponse<java.io.InputStream> response =
                 client.send(request, HttpResponse.BodyHandlers.ofInputStream());
         return new Response(response.statusCode(), response.headers().map(),

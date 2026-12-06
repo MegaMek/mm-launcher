@@ -43,6 +43,16 @@ public interface ReleaseTransport {
     Response get(URI uri, String accept) throws IOException, InterruptedException;
 
     /**
+     * Asks for the body from {@code offset} on, to continue an interrupted download. A server that
+     * honours the request answers 206 with a {@code Content-Range}; a transport or server that
+     * cannot answers 200 with the whole body, so callers must check the status and start over.
+     */
+    default Response getFrom(URI uri, String accept, long offset)
+            throws IOException, InterruptedException {
+        return get(uri, accept);
+    }
+
+    /**
      * A view that always asks the source instead of reusing shared metadata, for the final checks
      * that must see a withdrawn or replaced release before anything is downloaded or applied.
      */

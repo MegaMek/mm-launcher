@@ -40,10 +40,14 @@ import org.megamek.launcher.operation.OperationType;
 import org.megamek.launcher.operation.ProgressUnit;
 import org.megamek.launcher.update.StrictPathSafety;
 
+import org.megamek.launcher.diagnostics.SanitizedErrors;
+
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.ByteArrayOutputStream;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -55,7 +59,9 @@ import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -66,18 +72,31 @@ import java.util.UUID;
 public final class VerifiedPackageFetcher {
     private static final String BUNDLE = "org.megamek.launcher.services";
     private static final int MAX_REDIRECTS = 5;
-    private static final Duration OVERALL_TIMEOUT = Duration.ofHours(2);
+    private static final String PACKAGE_ACCEPT = "application/octet-stream";
+    // Waits before each new request after a transfer is interrupted. Only failures in a row that
+    // receive no new bytes use them up, so a long download on a slow, flaky connection can survive
+    // any number of separate interruptions while a source that stays down fails in about two minutes.
+    static final List<Duration> RETRY_DELAYS = List.of(Duration.ofSeconds(2),
+            Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofSeconds(30),
+            Duration.ofSeconds(60));
     // The download, one unpacked copy (larger than the compressed package) and some headroom.
     private static final long SPACE_PER_PACKAGE_BYTE = 3;
     private final ReleaseTransport transport;
     private final ReleaseCatalog catalog;
     private final SafeTarExtractor extractor;
     private final SpaceProbe space;
+    private final RetryPause pause;
 
     /** Reports the bytes this process may still write in a folder. */
     @FunctionalInterface
     interface SpaceProbe {
         long usableSpace(Path folder) throws IOException;
+    }
+
+    /** Waits before asking again for an interrupted package transfer. */
+    @FunctionalInterface
+    interface RetryPause {
+        void pause(Duration delay) throws InterruptedException;
     }
 
     public VerifiedPackageFetcher(ReleaseTransport transport) {
@@ -90,7 +109,13 @@ public final class VerifiedPackageFetcher {
 
     VerifiedPackageFetcher(ReleaseTransport transport, SafeTarExtractor extractor,
                            SpaceProbe space) {
+        this(transport, extractor, space, Thread::sleep);
+    }
+
+    VerifiedPackageFetcher(ReleaseTransport transport, SafeTarExtractor extractor,
+                           SpaceProbe space, RetryPause pause) {
         this.transport = transport;
+        this.pause = Objects.requireNonNull(pause, "pause");
         // The exact-release reads here are the last check before a transfer or Apply, so they
         // must see a release that was withdrawn or replaced moments ago.
         this.catalog = new ReleaseCatalog(transport.fresh());
@@ -108,7 +133,7 @@ public final class VerifiedPackageFetcher {
             throw new IOException("metadata asset identity or size is invalid");
         }
         ReleaseCatalog.validateInitialAssetUri(repository, release.tag(), asset);
-        try (ReleaseTransport.Response response = openDownload(asset.url(),
+        try (ReleaseTransport.Response response = openWholeDownload(asset.url(),
                 OperationContext.none(OperationType.UPDATE_PREVIEW))) {
             requireContentLength(response, asset);
             ByteArrayOutputStream output = new ByteArrayOutputStream();
@@ -128,15 +153,41 @@ public final class VerifiedPackageFetcher {
         }
     }
 
-    private ReleaseTransport.Response openDownload(URI initial, OperationContext context)
+    private ReleaseTransport.Response openWholeDownload(URI initial, OperationContext context)
+            throws IOException, InterruptedException {
+        try {
+            return openDownload(initial, context, 0);
+        } catch (TransferInterruptedException interrupted) {
+            throw interrupted.original();
+        }
+    }
+
+    /**
+     * Follows the asset's redirects to a 200 response, or to a 206 one when {@code offset} asks to
+     * continue from that byte. Failures a new request may get past are thrown as
+     * {@link TransferInterruptedException}.
+     */
+    private ReleaseTransport.Response openDownload(URI initial, OperationContext context, long offset)
             throws IOException, InterruptedException {
         URI uri = initial;
         for (int redirects = 0; ; redirects++) {
             context.checkpoint();
             ReleaseCatalog.validateDownloadUri(uri, redirects == 0);
-            ReleaseTransport.Response response = transport.get(uri, "application/octet-stream");
-            if (response.status() == 200) return response;
+            ReleaseTransport.Response response;
+            try {
+                response = offset == 0 ? transport.get(uri, PACKAGE_ACCEPT)
+                        : transport.getFrom(uri, PACKAGE_ACCEPT, offset);
+            } catch (IOException error) {
+                throw new TransferInterruptedException(error);
+            }
+            if (response.status() == 200 || (offset > 0 && response.status() == 206)) {
+                return response;
+            }
             try (response) {
+                if (response.status() >= 500 && response.status() <= 599) {
+                    throw new TransferInterruptedException(new IOException(
+                            "release asset download returned HTTP " + response.status()));
+                }
                 if (response.status() < 300 || response.status() > 399) {
                     throw new IOException("release asset download returned HTTP " + response.status());
                 }
@@ -160,6 +211,27 @@ public final class VerifiedPackageFetcher {
         try {
             if (Long.parseLong(length) != asset.size()) {
                 throw new IOException("download Content-Length differs from release metadata");
+            }
+        } catch (NumberFormatException error) {
+            throw new IOException("download Content-Length is invalid", error);
+        }
+    }
+
+    /** A 206 response must carry exactly the rest of the package, from the requested byte on. */
+    private static void requireContinuation(ReleaseTransport.Response response,
+                                            ReleaseCatalog.Asset asset, long offset)
+            throws IOException {
+        String range = response.firstHeader("content-range");
+        String expected = "bytes " + offset + "-" + (asset.size() - 1) + "/" + asset.size();
+        if (range == null || !range.trim().equalsIgnoreCase(expected)) {
+            throw new IOException("resumed download Content-Range does not continue the package");
+        }
+        String length = response.firstHeader("content-length");
+        if (length == null) return;
+        try {
+            if (Long.parseLong(length) != asset.size() - offset) {
+                throw new IOException("resumed download Content-Length does not match the rest "
+                        + "of the package");
             }
         } catch (NumberFormatException error) {
             throw new IOException("download Content-Length is invalid", error);
@@ -297,66 +369,130 @@ public final class VerifiedPackageFetcher {
                           Path output, PrintStream progress, OperationContext context)
             throws IOException, InterruptedException {
         ReleaseCatalog.validateInitialAssetUri(repository, tag, asset);
-        long deadline = System.nanoTime() + OVERALL_TIMEOUT.toNanos();
-        ReleaseTransport.Response response = null;
-        Throwable failure = null;
-        try {
-            context.phase(OperationPhase.DOWNLOAD, LocalizedText.of(BUNDLE, "VerifiedPackageFetcher.connecting"));
-            response = openDownload(asset.url(), context);
-            requireContentLength(response, asset);
-            MessageDigest digest = sha256();
-            long count = 0;
-            try (OperationContext.ResourceRegistration ignored =
-                         context.interruptible(response);
-                 var input = new DigestInputStream(response.body(), digest);
-                 var file = Files.newOutputStream(output, StandardOpenOption.CREATE_NEW,
-                         StandardOpenOption.WRITE)) {
+        // Only a published digest can prove that bytes joined from several responses are the
+        // release's bytes. Without one, the computed digest must come from one whole body, so an
+        // interrupted transfer starts again from the first byte.
+        boolean resumable = asset.publishedDigest().orElse(null)
+                instanceof PackageDigest.ValidPublished;
+        MessageDigest digest = sha256();
+        long count;
+        context.phase(OperationPhase.DOWNLOAD, LocalizedText.of(BUNDLE, "VerifiedPackageFetcher.connecting"));
+        try (FileChannel file = FileChannel.open(output, StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE)) {
+            List<IOException> interruptions = new ArrayList<>();
+            while (true) {
+                Attempt attempt = new Attempt();
+                try {
+                    transfer(asset, file, digest, context, attempt);
+                    count = file.position();
+                    break;
+                } catch (TransferInterruptedException interrupted) {
+                    IOException cause = interrupted.original();
+                    long reached = file.position();
+                    if (attempt.received > 0) interruptions.clear();
+                    if (interruptions.size() >= RETRY_DELAYS.size()) {
+                        for (IOException earlier : interruptions) cause.addSuppressed(earlier);
+                        throw cause;
+                    }
+                    interruptions.add(cause);
+                    Duration delay = RETRY_DELAYS.get(interruptions.size() - 1);
+                    progress.printf("RETRYING interrupted download at %,d of %,d bytes in %d s "
+                                    + "(retry %d of %d, %s): %s%n", reached, asset.size(),
+                            delay.toSeconds(), interruptions.size(), RETRY_DELAYS.size(),
+                            resumable ? "resuming" : "restarting",
+                            SanitizedErrors.text(cause.getMessage()));
+                    if (!resumable) restart(file, digest);
+                    context.phase(OperationPhase.DOWNLOAD, LocalizedText.of(BUNDLE,
+                            "VerifiedPackageFetcher.retrying", String.valueOf(interruptions.size()),
+                            String.valueOf(RETRY_DELAYS.size())));
+                    try {
+                        pause.pause(delay);
+                    } catch (InterruptedException stopped) {
+                        context.checkpoint();
+                        throw stopped;
+                    }
+                }
+            }
+        }
+        if (count != asset.size()) {
+            throw new IOException("truncated download: expected " + asset.size()
+                    + " bytes, received " + count);
+        }
+        String actual = HexFormat.of().formatHex(digest.digest());
+        PackageDigest.Sha256 resolved = verifyDigest(asset, actual);
+        context.progress(OperationPhase.VERIFY, count, count, ProgressUnit.BYTES,
+                LocalizedText.of(BUNDLE, "VerifiedPackageFetcher.packageVerified"));
+        progress.printf("VERIFIED %,d bytes SHA-256 %s%n", count, actual);
+        return resolved;
+    }
+
+    /**
+     * Requests the package from the file's current end and appends what arrives, feeding the same
+     * digest. A source that ignores the range request sends the whole package, which replaces the
+     * partial file.
+     */
+    private void transfer(ReleaseCatalog.Asset asset, FileChannel file, MessageDigest digest,
+                          OperationContext context, Attempt attempt)
+            throws IOException, InterruptedException {
+        long offset = file.position();
+        try (ReleaseTransport.Response response = openDownload(asset.url(), context, offset)) {
+            if (response.status() == 206) {
+                requireContinuation(response, asset, offset);
+            } else {
+                requireContentLength(response, asset);
+                if (offset > 0) restart(file, digest);
+            }
+            long count = file.position();
+            try (OperationContext.ResourceRegistration ignored = context.interruptible(response);
+                 var input = new DigestInputStream(response.body(), digest)) {
                 byte[] buffer = new byte[128 * 1024];
-                int read;
                 while (true) {
                     context.checkpoint();
+                    int read;
                     try {
                         read = input.read(buffer);
                     } catch (IOException error) {
                         context.checkpoint();
-                        throw error;
+                        if (Thread.currentThread().isInterrupted()) throw error;
+                        throw new TransferInterruptedException(error);
                     }
                     if (read < 0) break;
-                    if (System.nanoTime() > deadline) throw new IOException("download overall timeout");
                     if (read == 0) continue;
                     if (count > asset.size() - read) {
                         throw new IOException("download exceeds release metadata size");
                     }
-                    file.write(buffer, 0, read);
+                    ByteBuffer bytes = ByteBuffer.wrap(buffer, 0, read);
+                    while (bytes.hasRemaining()) file.write(bytes);
                     count += read;
+                    attempt.received += read;
                     context.progress(OperationPhase.DOWNLOAD, count, asset.size(),
                             ProgressUnit.BYTES, LocalizedText.of(BUNDLE,
                         "VerifiedPackageFetcher.downloaded", String.valueOf(count),
                         String.valueOf(asset.size())));
                 }
             }
-            if (count != asset.size()) {
-                throw new IOException("truncated download: expected " + asset.size()
-                        + " bytes, received " + count);
-            }
-            String actual = HexFormat.of().formatHex(digest.digest());
-            PackageDigest.Sha256 resolved = verifyDigest(asset, actual);
-            context.progress(OperationPhase.VERIFY, count, count, ProgressUnit.BYTES,
-                    LocalizedText.of(BUNDLE, "VerifiedPackageFetcher.packageVerified"));
-            progress.printf("VERIFIED %,d bytes SHA-256 %s%n", count, actual);
-            return resolved;
-        } catch (IOException | InterruptedException | RuntimeException error) {
-            failure = error;
-            throw error;
-        } finally {
-            if (response != null) {
-                try {
-                    response.close();
-                } catch (IOException closeFailure) {
-                    if (failure == null) throw closeFailure;
-                    failure.addSuppressed(closeFailure);
-                }
-            }
+        }
+    }
+
+    private static void restart(FileChannel file, MessageDigest digest) throws IOException {
+        file.truncate(0);
+        file.position(0);
+        digest.reset();
+    }
+
+    /** What one request delivered, kept when it fails partway. */
+    private static final class Attempt {
+        private long received;
+    }
+
+    /** A network failure that a new request may get past, unlike a failed integrity check. */
+    private static final class TransferInterruptedException extends IOException {
+        private TransferInterruptedException(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+
+        private IOException original() {
+            return (IOException) getCause();
         }
     }
 
