@@ -1,27 +1,27 @@
 # Graphical launcher checkpoint contract
 
 `gui [--registry <path>]` opens Swing without changing the no-arguments CLI behavior. The default
-registry is `%LOCALAPPDATA%\MegaMek\launcher-registry.json` on Windows,
-`~/Library/Application Support/MegaMek/launcher-registry.json` on macOS, an
-`$XDG_STATE_HOME/MegaMek` registry when configured, or `~/.megamek/launcher-registry.json`.
+registry is `%LOCALAPPDATA%\MegaMek Launcher\launcher-registry.json` on Windows,
+`~/Library/Application Support/MegaMek Launcher/launcher-registry.json` on macOS, an
+`$XDG_STATE_HOME/MegaMek Launcher` registry when configured, or `~/.megamek-launcher/launcher-registry.json`.
 An absent registry is an empty first run. An existing unreadable or corrupt registry is reported
 and is never reset. Its immediate launcher-owned parent is created only when the user consents to
 a mutation and its parent is already a real directory. State/receipt files remain outside every
 normal product/channel payload child; Linux keeps state and managed application data in their
 respective XDG/fallback locations.
 
-Only one graphical launcher runs per user and registry. At startup, before migration or any
-window, the launcher takes an OS file lock named after a hash of the user and registry path. It
-puts the lock in the per-user runtime folder: Flatpak's shared `$XDG_RUNTIME_DIR/app/<id>`, else
-`$XDG_RUNTIME_DIR` on Linux, else the Java temporary folder. It never creates the registry's
-folder for this. If another launcher holds the lock, the new one asks it over loopback, with a
-per-run token, to restore and raise its window, then quits. If the running launcher doesn't answer
-within 10 seconds, a dialog says it is open but not responding. The lock is released when the main
-window closes, or by the OS when the process ends. On Windows the held lock file can't be deleted;
-elsewhere the launcher refreshes the timestamps on both files every hour so cleaners keep them. A
-launcher self-update relaunches only after the old process has ended, so the relaunched copy opens
-normally. If the check itself fails, the launcher opens anyway. Different `--registry` folders, and
-command-line commands, are independent.
+Only one graphical launcher runs per user and registry. Before migration, the launcher takes
+an OS lock on `~/.mm-launcher/gui-<registry-id>.lock`, outside the registry and temporary
+folders. The ID accounts for filesystem case sensitivity even before the first save. Only the
+lock owner writes the loopback port and per-run token into that file, once at startup. Closing
+the window or exiting releases the lock. The file stays in place: the next owner replaces
+its contents without relying on cleanup. Self-update helpers wait for the old process to exit
+before reopening the launcher.
+
+A second start asks the first launcher to restore and raise its window. It quits once Swing
+handles the request, or shows a not-responding dialog if there is no answer within 10 seconds.
+If the lock check itself fails, the launcher logs a warning and opens anyway. Other registries
+and non-GUI commands are independent.
 
 ## Dialog buttons
 

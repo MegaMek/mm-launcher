@@ -36,108 +36,132 @@ package org.megamek.launcher.gui;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import javax.swing.SwingUtilities;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LauncherInstanceTest {
-    private static final Duration WAIT = Duration.ofMillis(600);
+    private static final Duration WAIT = Duration.ofSeconds(5);
 
     @TempDir
     Path directory;
 
-    private final Path registry = Path.of("state", "launcher-registry.json").toAbsolutePath();
-
     @Test
-    void aSecondLauncherRaisesTheFirstAndQuits() throws Exception {
+    void secondLaunchWaitsForSwingToRaiseTheWindow() throws Exception {
+        Path registry = directory.resolve("registry.json");
         try (LauncherInstance first = primary(registry)) {
-            CountDownLatch raised = new CountDownLatch(1);
-            first.onActivate(raised::countDown);
-
-            LauncherInstance.Claim second = LauncherInstance.claim(directory, registry, WAIT);
-
-            assertEquals(LauncherInstance.Outcome.ACTIVATED, second.outcome());
-            assertNull(second.instance());
-            assertTrue(raised.await(5, TimeUnit.SECONDS));
+            AtomicInteger attempts = new AtomicInteger();
+            first.listen(() -> SwingUtilities.isEventDispatchThread() && attempts.incrementAndGet() > 1);
+            assertNull(LauncherInstance.claim(directory, registry, WAIT));
+            assertEquals(2, attempts.get());
         }
     }
 
     @Test
-    void closingTheFirstLauncherLetsTheNextOneOpen() throws Exception {
-        primary(registry).close();
-
-        try (LauncherInstance next = primary(registry)) {
-            assertTrue(next != null);
-        }
-    }
-
-    @Test
-    void aHeldLockThatNeverAnswersIsReportedAfterTheWait() throws Exception {
+    void aBlockedEventThreadDoesNotAcknowledgeActivation() throws Exception {
+        Path registry = directory.resolve("registry.json");
+        CountDownLatch resume = new CountDownLatch(1);
         try (LauncherInstance first = primary(registry)) {
-            // Simulate a launcher that still holds the lock but stopped answering.
-            Files.delete(endpoint());
-
-            LauncherInstance.Claim second = LauncherInstance.claim(directory, registry, WAIT);
-
-            assertEquals(LauncherInstance.Outcome.UNRESPONSIVE, second.outcome());
+            first.listen(() -> true);
+            SwingUtilities.invokeLater(() -> {
+                try {
+                    resume.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            try {
+                assertThrows(TimeoutException.class, () ->
+                        LauncherInstance.claim(directory, registry, Duration.ofMillis(500)));
+            } finally {
+                resume.countDown();
+            }
+            assertNull(LauncherInstance.claim(directory, registry, WAIT));
         }
     }
 
     @Test
-    void closingKeepsAnEndpointThatAnotherLauncherWrote() throws Exception {
-        LauncherInstance first = primary(registry);
-        Path endpoint = endpoint();
-        Files.writeString(endpoint, "1234 another-launcher");
-
-        first.close();
-
-        assertEquals("1234 another-launcher", Files.readString(endpoint));
-    }
-
-    private Path endpoint() throws Exception {
-        try (Stream<Path> files = Files.list(directory)) {
-            return files.filter(file -> file.getFileName().toString().endsWith(".endpoint"))
-                    .findFirst().orElseThrow();
+    void registryCaseFollowsTheFilesystemEvenBeforeFirstSave() throws Exception {
+        Files.createDirectory(directory.resolve("CaseProbe"));
+        boolean insensitive = Files.exists(directory.resolve("caseprobe"));
+        Path registry = directory.resolve("State").resolve("Registry.json");
+        Path alias = directory.resolve("state").resolve("registry.json");
+        try (LauncherInstance first = primary(registry)) {
+            first.listen(() -> true);
+            assertFalse(Files.exists(registry.getParent()));
+            try (LauncherInstance other = LauncherInstance.claim(directory, alias, WAIT)) {
+                assertEquals(insensitive, other == null);
+            }
+            Files.createDirectory(registry.getParent());
+            Files.createFile(registry);
+            assertNull(LauncherInstance.claim(directory, registry, WAIT));
+            try (LauncherInstance other = LauncherInstance.claim(directory, alias, WAIT)) {
+                assertEquals(insensitive, other == null);
+            }
         }
     }
 
     @Test
-    void eachRegistryHasItsOwnLauncher() throws Exception {
-        Path other = Path.of("sandbox", "launcher-registry.json").toAbsolutePath();
-        try (LauncherInstance first = primary(registry);
-             LauncherInstance second = primary(other)) {
-            assertTrue(first != second);
+    void closingReleasesOnlyThisRegistry() throws Exception {
+        Path registry = directory.resolve("registry.json");
+        Path other = directory.resolve("sandbox.json");
+        try (LauncherInstance sandbox = primary(other)) {
+            sandbox.listen(() -> true);
+            primary(registry).close();
+            try (LauncherInstance next = primary(registry)) {
+                assertNull(LauncherInstance.claim(directory, other, WAIT));
+            }
         }
     }
 
     @Test
-    void flatpakCopiesShareTheirAppRuntimeFolder() throws Exception {
-        Path runtime = Files.createDirectories(directory.resolve("run"));
-        Path shared = Files.createDirectories(runtime.resolve("app").resolve("org.megamek.launcher"));
+    void updateRelaunchCanClaimImmediatelyAfterTheOldJvmExits() throws Exception {
+        Path registry = directory.resolve("registry.json");
+        Process old = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), LauncherInstanceTest.class.getName(),
+                directory.toString(), registry.toString()).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try {
+            FutureTask<String> ready = new FutureTask<>(old.inputReader()::readLine);
+            Thread.ofVirtual().start(ready);
+            assertEquals("ready", ready.get(15, TimeUnit.SECONDS));
+            assertNull(LauncherInstance.claim(directory, registry, WAIT));
+            old.getOutputStream().close();
+            assertTrue(old.waitFor(15, TimeUnit.SECONDS));
+            assertEquals(0, old.exitValue());
+            try (LauncherInstance replacement = primary(registry)) {
+                replacement.listen(() -> true);
+                assertNull(LauncherInstance.claim(directory, registry, WAIT));
+            }
+        } finally {
+            if (old.isAlive()) old.destroyForcibly().waitFor();
+        }
+    }
 
-        assertEquals(shared, LauncherInstance.runtimeDirectory("Linux", name -> switch (name) {
-            case "XDG_RUNTIME_DIR" -> runtime.toString();
-            case "FLATPAK_ID" -> "org.megamek.launcher";
-            default -> null;
-        }, directory.resolve("tmp").toString()));
-        assertEquals(runtime, LauncherInstance.runtimeDirectory("Linux",
-                name -> name.equals("XDG_RUNTIME_DIR") ? runtime.toString() : null,
-                directory.resolve("tmp").toString()));
-        assertEquals(directory.resolve("tmp"), LauncherInstance.runtimeDirectory("Windows 11",
-                name -> name.equals("XDG_RUNTIME_DIR") ? runtime.toString() : null,
-                directory.resolve("tmp").toString()));
+    /** Simulate the updater's System.exit without relying on a windowClosed event. */
+    public static void main(String[] args) throws Exception {
+        LauncherInstance instance = LauncherInstance.claim(Path.of(args[0]), Path.of(args[1]), WAIT);
+        instance.listen(() -> true);
+        System.out.println("ready");
+        System.in.read();
+        System.exit(0);
     }
 
     private LauncherInstance primary(Path forRegistry) throws Exception {
-        LauncherInstance.Claim claim = LauncherInstance.claim(directory, forRegistry, WAIT);
-        assertEquals(LauncherInstance.Outcome.PRIMARY, claim.outcome());
-        return claim.instance();
+        LauncherInstance instance = LauncherInstance.claim(directory, forRegistry, WAIT);
+        assertNotNull(instance);
+        return instance;
     }
 }

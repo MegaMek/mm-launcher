@@ -49,6 +49,7 @@ import java.nio.file.Path;
 import java.io.IOException;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -85,25 +86,23 @@ public final class GuiLauncher {
             error.println("ERROR: the graphical launcher cannot start in a headless environment");
             return 2;
         }
-        LauncherInstance instance = null;
+        LauncherInstance instance;
         try {
-            LauncherInstance.Claim claim = LauncherInstance.claim(selection.registry());
-            if (claim.outcome() == LauncherInstance.Outcome.ACTIVATED) return 0;
-            if (claim.outcome() == LauncherInstance.Outcome.UNRESPONSIVE) {
-                Toolkit.getDefaultToolkit();
-                SwingUtilities.invokeLater(() -> {
-                    LauncherAppearance.install(LauncherAppearance.DEFAULT);
-                    LauncherAlertDialog.showMessage(null, GuiScale.DEFAULT, "MegaMek Launcher",
-                            I18n.getTextAt(BUNDLE, "GuiLauncher.alreadyOpenNotResponding"));
-                });
-                // A nonzero result would exit before the player sees why nothing opened.
-                return 0;
-            }
-            instance = claim.instance();
+            instance = LauncherInstance.claim(selection.registry());
+            if (instance == null) return 0;
+        } catch (TimeoutException unresponsive) {
+            Toolkit.getDefaultToolkit();
+            SwingUtilities.invokeLater(() -> {
+                LauncherAppearance.install(LauncherAppearance.DEFAULT);
+                LauncherAlertDialog.showMessage(null, GuiScale.DEFAULT, "MegaMek Launcher",
+                        I18n.getTextAt(BUNDLE, "GuiLauncher.alreadyOpenNotResponding"));
+            });
+            return 0;
         } catch (IOException claimError) {
             // Never stop the launcher from opening just because the check itself failed.
             error.println("WARNING: cannot check for another open launcher: "
                     + claimError.getMessage());
+            instance = null;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return 130;
@@ -119,6 +118,7 @@ public final class GuiLauncher {
                 try {
                     DefaultRegistryMigration.migrate(selection.registry(), legacyRegistry());
                 } catch (IOException migrationError) {
+                    if (primary != null) primary.close();
                     error.println("ERROR: launcher state migration stopped: "
                             + migrationError.getMessage());
                     LauncherAlertDialog.showMessage(null, GuiScale.DEFAULT, "MegaMek Launcher",
@@ -140,10 +140,7 @@ public final class GuiLauncher {
             }
             LauncherFrame frame = new LauncherFrame(services);
             if (primary != null) {
-                primary.onActivate(() -> SwingUtilities.invokeLater(() -> bringToFront(frame)));
-                // The process can outlive its window while work winds down; let a new launcher
-                // open as soon as this one's window is gone. Otherwise the OS releases the lock
-                // when the process ends, which is what a self-update's relaunch waits for.
+                primary.listen(() -> bringToFront(frame));
                 frame.addWindowListener(new WindowAdapter() {
                     @Override public void windowClosed(WindowEvent event) {
                         primary.close();
@@ -156,17 +153,21 @@ public final class GuiLauncher {
     }
 
     /** Raises the open window for a launcher that was started again. */
-    static void bringToFront(Frame frame) {
+    private static boolean bringToFront(Frame frame) {
         // Before Home loads with the intro off, the window shows itself once it is ready.
-        if (!frame.isVisible()) return;
+        if (!frame.isVisible()) return false;
         int state = frame.getExtendedState();
         if ((state & Frame.ICONIFIED) != 0) frame.setExtendedState(state & ~Frame.ICONIFIED);
         // Windows lets a background process raise its window only while it is topmost.
         boolean onTop = frame.isAlwaysOnTop();
-        frame.setAlwaysOnTop(true);
-        frame.toFront();
-        frame.setAlwaysOnTop(onTop);
+        try {
+            frame.setAlwaysOnTop(true);
+            frame.toFront();
+        } finally {
+            frame.setAlwaysOnTop(onTop);
+        }
         frame.requestFocus();
+        return true;
     }
 
     static Path registryArgument(String[] args) {
