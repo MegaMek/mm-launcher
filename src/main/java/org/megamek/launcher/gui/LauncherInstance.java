@@ -100,7 +100,8 @@ final class LauncherInstance implements AutoCloseable {
 
     static LauncherInstance claim(Path directory, Path registry, Duration wait)
             throws IOException, InterruptedException, TimeoutException {
-        Path file = directory.resolve("gui-" + registryKey(registry) + ".lock");
+        UUID key = registryKey(registry, LauncherInstance::ignoresCase);
+        Path file = directory.resolve("gui-" + key + ".lock");
         FileChannel channel = WINDOWS
                 ? FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.READ,
                         StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS, ExtendedOpenOption.NOSHARE_DELETE)
@@ -195,21 +196,61 @@ final class LauncherInstance implements AutoCloseable {
         }
     }
 
-    private static UUID registryKey(Path registry) throws IOException {
+    @FunctionalInterface
+    interface CaseProbe {
+        boolean ignoresCase(Path directory) throws IOException;
+    }
+
+    static UUID registryKey(Path registry, CaseProbe probe) throws IOException {
         Path path = registry.toAbsolutePath().normalize();
-        boolean ignoreCase = WINDOWS;
-        // Probe an existing ancestor without creating the registry or its directory on first run.
-        for (Path dir = path.getParent(); dir != null && dir.getFileName() != null; dir = dir.getParent()) {
-            if (!Files.isDirectory(dir)) continue;
-            String name = dir.getFileName().toString();
-            String other = name.toUpperCase(Locale.ROOT);
-            if (other.equals(name)) other = name.toLowerCase(Locale.ROOT);
-            if (other.equals(name)) continue;
-            Path alias = dir.resolveSibling(other);
-            ignoreCase = Files.exists(alias) && Files.isSameFile(dir, alias);
-            break;
+        Path parent = path.getRoot();
+        StringBuilder identity = new StringBuilder(parent.toString().toLowerCase(Locale.ROOT));
+        // A mount point's name belongs to its parent. Its children can have different case rules.
+        for (Path part : path) {
+            Path entry = parent.resolve(part);
+            if (Files.notExists(entry, LinkOption.NOFOLLOW_LINKS)) {
+                String missing = parent.relativize(path).toString();
+                identity.append(probe.ignoresCase(parent) ? missing.toLowerCase(Locale.ROOT) : missing);
+                break;
+            }
+            String name = part.toString();
+            String lower = name.toLowerCase(Locale.ROOT);
+            identity.append(!name.equals(lower) && sameEntry(entry, lower) ? lower : name);
+            if (!entry.equals(path)) identity.append(path.getFileSystem().getSeparator());
+            parent = entry;
         }
-        String identity = ignoreCase ? path.toString().toLowerCase(Locale.ROOT) : path.toString();
-        return UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8));
+        return UUID.nameUUIDFromBytes(identity.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static boolean sameEntry(Path entry, String spelling) throws IOException {
+        Path alias = entry.resolveSibling(spelling);
+        if (Files.isSymbolicLink(entry) || Files.isSymbolicLink(alias)
+                || !Files.exists(alias, LinkOption.NOFOLLOW_LINKS)) return false;
+        // Windows Path.equals (and thus isSameFile) ignores case even in case-sensitive directories.
+        return WINDOWS ? entry.toRealPath().toString().equals(alias.toRealPath().toString())
+                : Files.isSameFile(entry, alias);
+    }
+
+    private static boolean ignoresCase(Path directory) throws IOException {
+        try (var entries = Files.newDirectoryStream(directory)) {
+            for (Path entry : entries) {
+                if (Files.isSymbolicLink(entry)) continue;
+                String name = entry.getFileName().toString();
+                if (name.startsWith(".mm-case-")) continue;
+                String other = name.toUpperCase(Locale.ROOT);
+                if (other.equals(name)) other = name.toLowerCase(Locale.ROOT);
+                if (other.equals(name)) continue;
+                boolean insensitive = sameEntry(entry, other);
+                if (Files.exists(entry, LinkOption.NOFOLLOW_LINKS)) return insensitive;
+            }
+        }
+        // An empty folder offers no spelling to compare. Never create the registry or its parent.
+        StrictPathSafety.requireDirectory(directory, "registry ancestor");
+        Path probe = Files.createTempFile(directory, ".mm-case-", ".tmp");
+        try {
+            return sameEntry(probe, probe.getFileName().toString().toUpperCase(Locale.ROOT));
+        } finally {
+            Files.delete(probe);
+        }
     }
 }

@@ -12,9 +12,11 @@ respective XDG/fallback locations.
 
 Only one graphical launcher runs per user and registry. Before migration, the launcher takes
 an OS lock on `~/.mm-launcher/gui-<registry-id>.lock`, outside the registry and temporary
-folders. The ID accounts for filesystem case sensitivity even before the first save. Only the
-lock owner writes the loopback port and per-run token into that file, once at startup. Closing
-the window or exiting releases the lock. The file stays in place: the next owner replaces
+folders. The ID respects case rules on each side of a mount point. For missing names, the
+launcher checks inside the nearest existing folder. If no entry there can show the case rules,
+it creates and removes an empty probe file without creating the registry or any directories.
+Only the lock owner writes the loopback port and per-run token into the lock file, once at
+startup. Closing the window or exiting releases the lock. The file stays in place: the next owner replaces
 its contents without relying on cleanup. Self-update helpers wait for the old process to exit
 before reopening the launcher.
 

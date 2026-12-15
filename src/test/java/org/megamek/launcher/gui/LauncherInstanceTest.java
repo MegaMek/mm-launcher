@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import javax.swing.SwingUtilities;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -48,10 +49,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class LauncherInstanceTest {
     private static final Duration WAIT = Duration.ofSeconds(5);
@@ -111,6 +115,61 @@ class LauncherInstanceTest {
             try (LauncherInstance other = LauncherInstance.claim(directory, alias, WAIT)) {
                 assertEquals(insensitive, other == null);
             }
+        }
+    }
+
+    @Test
+    void missingNamesFollowTheMountedVolumeRatherThanItsParent() throws Exception {
+        Path mount = Files.createDirectory(directory.resolve("Volume"));
+        Path registry = mount.resolve("State").resolve("Registry.json");
+        Path variant = mount.resolve("state").resolve("registry.json");
+        LauncherInstance.CaseProbe insensitiveMount = mount::equals;
+        LauncherInstance.CaseProbe sensitiveMount = dir -> !mount.equals(dir);
+
+        var beforeSave = LauncherInstance.registryKey(registry, insensitiveMount);
+        assertEquals(beforeSave, LauncherInstance.registryKey(variant, insensitiveMount));
+        assertNotEquals(LauncherInstance.registryKey(registry, sensitiveMount),
+                LauncherInstance.registryKey(variant, sensitiveMount));
+        assertFalse(Files.exists(registry.getParent()));
+        Files.createDirectory(variant.getParent());
+        Files.createFile(variant);
+        assertEquals(beforeSave, LauncherInstance.registryKey(variant, insensitiveMount));
+    }
+
+    @Test
+    void emptyRegistryFolderHasTheSameIdentityAfterFirstSave() throws Exception {
+        Path folder = Files.createDirectory(directory.toRealPath().resolve("Empty"));
+        Path registry = folder.resolve("Registry.json");
+        try (LauncherInstance first = primary(registry)) {
+            first.listen(() -> true);
+            try (var files = Files.list(folder)) {
+                assertTrue(files.findAny().isEmpty());
+            }
+            Files.createFile(registry);
+            assertNull(LauncherInstance.claim(directory, registry, WAIT));
+        }
+    }
+
+    @Test
+    void caseVariantSymlinkDoesNotMergeRegistriesOrChangeTheKeyOnFirstSave() throws Exception {
+        Path parent = Files.createDirectory(directory.toRealPath().resolve("STATE"));
+        Path link = parent.resolveSibling("state");
+        assumeFalse(Files.exists(link), "requires a case-sensitive directory");
+        try {
+            Files.createSymbolicLink(link, parent);
+        } catch (UnsupportedOperationException | IOException unavailable) {
+            assumeTrue(false, "symbolic links are unavailable: " + unavailable.getMessage());
+        }
+        Path registry = parent.resolve("Nested").resolve("Registry.json");
+        Path other = registry.resolveSibling("registry.json");
+        try (LauncherInstance first = primary(registry);
+             LauncherInstance second = primary(other)) {
+            first.listen(() -> true);
+            second.listen(() -> true);
+            Files.createDirectory(registry.getParent());
+            Files.createFile(registry);
+            assertNull(LauncherInstance.claim(directory, registry, WAIT));
+            assertNull(LauncherInstance.claim(directory, other, WAIT));
         }
     }
 
