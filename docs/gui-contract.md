@@ -10,6 +10,19 @@ a mutation and its parent is already a real directory. State/receipt files remai
 normal product/channel payload child; Linux keeps state and managed application data in their
 respective XDG/fallback locations.
 
+Only one graphical launcher runs per user and registry. At startup, before migration or any
+window, the launcher takes an OS file lock named after a hash of the user and registry path. It
+puts the lock in the per-user runtime folder: Flatpak's shared `$XDG_RUNTIME_DIR/app/<id>`, else
+`$XDG_RUNTIME_DIR` on Linux, else the Java temporary folder. It never creates the registry's
+folder for this. If another launcher holds the lock, the new one asks it over loopback, with a
+per-run token, to restore and raise its window, then quits. If the running launcher doesn't answer
+within 10 seconds, a dialog says it is open but not responding. The lock is released when the main
+window closes, or by the OS when the process ends. On Windows the held lock file can't be deleted;
+elsewhere the launcher refreshes the timestamps on both files every hour so cleaners keep them. A
+launcher self-update relaunches only after the old process has ended, so the relaunched copy opens
+normally. If the check itself fails, the launcher opens anyway. Different `--registry` folders, and
+command-line commands, are independent.
+
 ## Dialog buttons
 
 Every dialog uses one footer: its actions are centred, equally wide (at least 88 scaled pixels),
