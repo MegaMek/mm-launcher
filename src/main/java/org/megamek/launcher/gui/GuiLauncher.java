@@ -38,14 +38,18 @@ import org.megamek.launcher.onboarding.PlatformInstallLocations;
 import org.megamek.launcher.update.StrictPathSafety;
 
 import javax.swing.SwingUtilities;
+import java.awt.Frame;
 import java.awt.GraphicsEnvironment;
 import java.awt.Toolkit;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.PrintStream;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.io.IOException;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -82,6 +86,28 @@ public final class GuiLauncher {
             error.println("ERROR: the graphical launcher cannot start in a headless environment");
             return 2;
         }
+        LauncherInstance instance;
+        try {
+            instance = LauncherInstance.claim(selection.registry());
+            if (instance == null) return 0;
+        } catch (TimeoutException unresponsive) {
+            Toolkit.getDefaultToolkit();
+            SwingUtilities.invokeLater(() -> {
+                LauncherAppearance.install(LauncherAppearance.DEFAULT);
+                LauncherAlertDialog.showMessage(null, GuiScale.DEFAULT, "MegaMek Launcher",
+                        I18n.getTextAt(BUNDLE, "GuiLauncher.alreadyOpenNotResponding"));
+            });
+            return 0;
+        } catch (IOException claimError) {
+            // Never stop the launcher from opening just because the check itself failed.
+            error.println("WARNING: cannot check for another open launcher: "
+                    + claimError.getMessage());
+            instance = null;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return 130;
+        }
+        LauncherInstance primary = instance;
         // Linux names windows after the class at the bottom of the thread that starts the AWT
         // toolkit. Starting it here, on the main thread, keeps that name equal to the menu
         // entry's StartupWMClass, so desktops show the launcher's own icon for its windows.
@@ -92,6 +118,7 @@ public final class GuiLauncher {
                 try {
                     DefaultRegistryMigration.migrate(selection.registry(), legacyRegistry());
                 } catch (IOException migrationError) {
+                    if (primary != null) primary.close();
                     error.println("ERROR: launcher state migration stopped: "
                             + migrationError.getMessage());
                     LauncherAlertDialog.showMessage(null, GuiScale.DEFAULT, "MegaMek Launcher",
@@ -111,9 +138,36 @@ public final class GuiLauncher {
             if (!saved.equals(LauncherAppearance.DEFAULT)) {
                 LauncherAppearance.install(saved);
             }
-            new LauncherFrame(services).showWindowWithGreeting();
+            LauncherFrame frame = new LauncherFrame(services);
+            if (primary != null) {
+                primary.listen(() -> bringToFront(frame));
+                frame.addWindowListener(new WindowAdapter() {
+                    @Override public void windowClosed(WindowEvent event) {
+                        primary.close();
+                    }
+                });
+            }
+            frame.showWindowWithGreeting();
         });
         return 0;
+    }
+
+    /** Raises the open window for a launcher that was started again. */
+    private static boolean bringToFront(Frame frame) {
+        // Before Home loads with the intro off, the window shows itself once it is ready.
+        if (!frame.isVisible()) return false;
+        int state = frame.getExtendedState();
+        if ((state & Frame.ICONIFIED) != 0) frame.setExtendedState(state & ~Frame.ICONIFIED);
+        // Windows lets a background process raise its window only while it is topmost.
+        boolean onTop = frame.isAlwaysOnTop();
+        try {
+            frame.setAlwaysOnTop(true);
+            frame.toFront();
+        } finally {
+            frame.setAlwaysOnTop(onTop);
+        }
+        frame.requestFocus();
+        return true;
     }
 
     static Path registryArgument(String[] args) {

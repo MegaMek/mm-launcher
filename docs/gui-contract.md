@@ -1,14 +1,29 @@
 # Graphical launcher checkpoint contract
 
 `gui [--registry <path>]` opens Swing without changing the no-arguments CLI behavior. The default
-registry is `%LOCALAPPDATA%\MegaMek\launcher-registry.json` on Windows,
-`~/Library/Application Support/MegaMek/launcher-registry.json` on macOS, an
-`$XDG_STATE_HOME/MegaMek` registry when configured, or `~/.megamek/launcher-registry.json`.
+registry is `%LOCALAPPDATA%\MegaMek Launcher\launcher-registry.json` on Windows,
+`~/Library/Application Support/MegaMek Launcher/launcher-registry.json` on macOS, an
+`$XDG_STATE_HOME/MegaMek Launcher` registry when configured, or `~/.megamek-launcher/launcher-registry.json`.
 An absent registry is an empty first run. An existing unreadable or corrupt registry is reported
 and is never reset. Its immediate launcher-owned parent is created only when the user consents to
 a mutation and its parent is already a real directory. State/receipt files remain outside every
 normal product/channel payload child; Linux keeps state and managed application data in their
 respective XDG/fallback locations.
+
+Only one graphical launcher runs per user and registry. Before migration, the launcher takes
+an OS lock on `~/.mm-launcher/gui-<registry-id>.lock`, outside the registry and temporary
+folders. The ID respects case rules on each side of a mount point. For missing names, the
+launcher checks inside the nearest existing folder. If no entry there can show the case rules,
+it creates and removes an empty probe file without creating the registry or any directories.
+Only the lock owner writes the loopback port and per-run token into the lock file, once at
+startup. Closing the window or exiting releases the lock. The file stays in place: the next owner replaces
+its contents without relying on cleanup. Self-update helpers wait for the old process to exit
+before reopening the launcher.
+
+A second start asks the first launcher to restore and raise its window. It quits once Swing
+handles the request, or shows a not-responding dialog if there is no answer within 10 seconds.
+If the lock check itself fails, the launcher logs a warning and opens anyway. Other registries
+and non-GUI commands are independent.
 
 ## Dialog buttons
 
