@@ -4,7 +4,7 @@ name: Backport Merged Pull Requests
 
 # A small bug fix goes to main and to the current release branch. Instead of opening the second pull
 # request by hand, put the "Backport" label on the main pull request. When it merges, this workflow
-# cherry-picks the merged commit onto the current release branch and opens the patch pull request,
+# cherry-picks the fix onto a branch based on the current release and opens the patch pull request,
 # titled with "(PATCH)" after the colon:
 #
 #     Fix #9720: Toxic air breaches the cockpit        (the main pull request)
@@ -19,34 +19,29 @@ name: Backport Merged Pull Requests
 #
 # The label also works when added after the merge.
 #
-# Merge commits in the pull request, such as "Merge branch 'main'", are left out of the cherry-pick.
+# The workflow never merges a patch pull request. Review the release diff against the original fix
+# and merge by hand. Green CI alone is not enough: the cherry-pick skips merge commits, so conflict
+# resolutions made only in those commits may be missing.
 #
 # main and the release branch drift apart, so some fixes will not fit. If the cherry-pick conflicts,
 # the workflow opens the patch pull request as a draft with the conflict committed, and comments on
-# the main pull request with how to resolve it: fix the conflict on its branch, mark it ready and
-# merge it by hand.
-#
-# Every patch pull request is merged by hand once its build passes. The fix was already reviewed on
-# main, so it needs no second review, only a green build, because the release branch holds older
-# code than main. Unlike MegaMek's copy of this workflow, the launcher's does not merge automatically:
-# launcher backports are rare, and its CI only runs for some paths, so a fixed wait for CI would hang
-# on a pull request that has none.
+# the main pull request with how to resolve it. Fix the conflict on the patch branch and mark the
+# pull request ready for review.
 #
 # The run is red when a backport that was asked for has no patch pull request. A comment on the pull
 # request says why. Running it again is safe: a target that already has a patch pull request, open or
 # merged, is left alone. The run is green when there is nothing to do: the patch pull request exists,
 # or the target branch already holds the changes.
 #
-# Calls to GitHub that fail or hang are tried again. If GitHub still does not answer, the run is red;
-# that is never taken to mean "there is no release branch". Opening the patch pull request is the one
-# call that is not tried again: the run is red, a comment says why, and a re-run opens it.
+# A failed lookup is retried, never taken to mean "there is no release branch". If the action
+# reports a failure opening a patch pull request, re-run the workflow to try again.
 #
-# With a GitHub App configured, the patch pull request's CI starts by itself. The App is set with the
+# With a GitHub App configured, applicable CI runs start automatically. The App is set with the
 # BACKPORT_APP_ID variable and the BACKPORT_APP_PRIVATE_KEY secret (repository or organization
 # level). It needs write access to contents and pull requests.
 #
-# Without the App, the patch pull request is opened with GITHUB_TOKEN. GitHub does not start CI on
-# it then: close and reopen it to run CI.
+# If the App is absent or token creation fails, the workflow uses GITHUB_TOKEN instead. Close and
+# reopen the patch pull request to start CI in that case.
 #
 # pull_request_target gives the token write access when the main pull request came from a fork. The
 # workflow only cherry-picks the merged commits; it never builds or runs the pull request's code.
@@ -96,7 +91,7 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No backport App is configured. The patch pull request will need a close and reopen to start CI, and a merge by hand."
+            echo "::notice::No backport App is configured. Close and reopen the patch pull request to start CI."
           fi
 
       # A pull request opened with the App's token starts CI like one a person opened. The token only
@@ -318,11 +313,11 @@ jobs:
           # The note at the top says plainly that no person opened this pull request.
           pull_description: |-
             > [!NOTE]
-            > **Opened automatically** by the Backport Merged Pull Requests workflow, because #${pull_number} merged with a backport label for `${target_branch}`. Nobody has built or tested this branch yet.
+            > **Review and merge by hand.** Compare the diff against `${target_branch}` with the original fix in #${pull_number}. Green CI alone is not enough: the workflow skips merge commits, so conflict resolutions made only in those commits may be missing.
             >
-            > ${{ steps.app.outputs.token && 'Its build starts by itself. Merge it by hand once the build is green; a draft has a conflict to fix first.' || 'CI does not start on its own. Close and reopen this pull request to run it, then merge it by hand once the build is green.' }}
+            > If this is a draft, resolve the committed conflicts and mark it ready for review. ${{ steps.app.outputs.token && 'Applicable CI runs start automatically.' || 'CI does not start on its own. Close and reopen this pull request to run it.' }}
 
-            Backport of #${pull_number} to `${target_branch}`.
+            Automatically opened backport of #${pull_number} to `${target_branch}`.
 
             ${pull_description}
           # The same labels as the main pull request, apart from the backport labels.
