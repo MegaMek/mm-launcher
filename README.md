@@ -191,13 +191,15 @@ so a cut whose next line would be invalid or already used is refused up front ra
 While a cut's finalization hasn't moved `main` to the next line, Experimental releases from `main` are refused.
 It never runs automatically on pushes or pull requests. Major/minor version changes are otherwise explicit source changes.
 
-Fixes merged to `main` with the **Backport** label are copied to the newest `releases/*` branch by the
-`Backport merged pull requests` workflow, which opens a pull request there (a `backport <branch>` label
-names another branch). It uses `BACKPORT_APP_ID` and `BACKPORT_APP_PRIVATE_KEY` when configured, otherwise
-the Actions token, whose pull requests need CI started by hand. Patch pull requests are merged by hand once
-their build passes; unlike MegaMek's, the launcher's backport workflow never merges automatically.
+For fixes merged to `main` with the **Backport** label, `Backport Merged Pull Requests` opens a patch
+pull request against the newest `releases/*` branch (or the branch named by a `backport <branch>` label).
+With `BACKPORT_APP_ID` and `BACKPORT_APP_PRIVATE_KEY` configured, applicable CI runs start automatically.
+If the workflow uses the Actions token instead, close and reopen the patch pull request to start CI.
+Resolve any draft conflicts, compare the release diff with the original fix, and **merge by hand**.
+Green CI alone is not enough: the workflow skips merge commits, so conflict resolutions made only in
+those commits may be missing.
 
-The workflow calls the ordinary native-installer CI at the captured candidate commit and
+The `Publish launcher release` workflow calls the ordinary native-installer CI at the captured candidate commit and
 waits for all four platforms' builds, the Flatpak build, package inspections, required headless tests,
 and release tooling tests to pass. A read-only release-assets job stages this run's six installers, the
 Linux portable archive, the Flatpak bundle and their eight checksum
