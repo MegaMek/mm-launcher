@@ -38,7 +38,8 @@ name: Backport Merged Pull Requests
 # or the target branch already holds the changes.
 #
 # Calls to GitHub that fail or hang are tried again. If GitHub still does not answer, the run is red;
-# that is never taken to mean "there is no release branch".
+# that is never taken to mean "there is no release branch". Opening the patch pull request is the one
+# call that is not tried again: the run is red, a comment says why, and a re-run opens it.
 #
 # With a GitHub App configured, the patch pull request's CI starts by itself. The App is set with the
 # BACKPORT_APP_ID variable and the BACKPORT_APP_PRIVATE_KEY secret (repository or organization
@@ -316,9 +317,25 @@ jobs:
 
       # The action's own calls to GitHub are not tried again. When one fails while it reads the pull
       # request, it stops before it has opened or commented on anything, so it can simply start over.
-      - name: Wait before a second attempt
+      # When it hits the time limit instead, it can stop anywhere, so remove its local branches: it
+      # cannot create a branch that is already there.
+      #
+      # When it cannot open a patch pull request, the action has already commented on that and its step
+      # is green. That is not tried again here, because it could post the same comment twice.
+      - name: Prepare a second attempt
         if: steps.backport.outcome == 'failure'
-        run: sleep 30
+        env:
+          BRANCHES: ${{ steps.targets.outputs.branches }}
+          PULL_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          rm -f .git/index.lock
+          git reset --quiet --hard
+          git cherry-pick --quit
+          git checkout --quiet --detach
+          for branch in $BRANCHES; do
+            git update-ref -d "refs/heads/backport-${PULL_NUMBER}-to-${branch}"
+          done
+          sleep 30
 
       - name: Open the patch pull request (second attempt)
         id: backport_again
@@ -387,7 +404,7 @@ jobs:
                 | select(test(\"^(Successfully created|Created) backport PR\") | not) | tojson")" || comments=""
             if (( $(grep -c . <<< "$comments") < ${#refused[@]} )); then
               for branch in "${refused[@]}"; do
-                grep -Fq "$branch" <<< "$comments" \
+                grep -Fq -e "\`${branch}\`" -e " ${branch} with exitcode " <<< "$comments" \
                   || echo "- \`${branch}\`: the backport action reported a failure." >> "$problems"
               done
             fi
