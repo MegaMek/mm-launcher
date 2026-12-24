@@ -159,9 +159,8 @@ jobs:
           exit 1
           EOF
 
-          # git: the real git, with "retry" for the commands that talk to GitHub. The backport action
-          # stops completely when it cannot fetch a target branch. Told that the fetch worked, it finds
-          # the branch missing, reports that one target as failed and goes on to the next.
+          # The action fetches targets from the snapshots taken below. A missing snapshot must fail
+          # the fetch, even if an earlier checkout left an origin/<branch> ref behind.
           cat > "$bin/git" <<EOF
           #!/usr/bin/env bash
           # checkout uses git -c protocol.version=2 fetch. Keep all options when invoking git.
@@ -173,13 +172,10 @@ jobs:
             fetch | push | ls-remote) ;;
             *) exec "$(command -v git)" "\${args[@]}" ;;
           esac
-          code=0
-          "$bin/retry" "$(command -v git)" "\${args[@]}" || code=\$?
-          if [[ "\$1 \$code" == "fetch 1" && " \$BACKPORT_TARGETS " == *" \${!#} "* ]]; then
-            echo "Gave up on fetching \${!#}. Only this target fails." >&2
-            exit 0
+          if [[ "\$1 \$2 \$3" == "fetch --depth=1 origin" && -n "\$4" && " \$BACKPORT_TARGETS " == *" \$4 "* ]]; then
+            exec "$(command -v git)" fetch --no-tags . "+refs/backport-targets/\$4:refs/remotes/origin/\$4"
           fi
-          exit "\$code"
+          exec "$bin/retry" "$(command -v git)" "\${args[@]}"
           EOF
 
           # backport-comment NUMBER < TEXT: comments on a pull request. There is one comment for each
@@ -281,20 +277,40 @@ jobs:
           # The backport branch is pushed with this token.
           token: ${{ steps.app.outputs.token || github.token }}
 
+      # v5 aborts its entire target loop on transport errors. Fetch each target independently and
+      # give both attempts only the snapshots that succeeded. Never treat a timeout as a missing ref.
+      - name: Fetch the target branches
+        id: fetched
+        if: steps.targets.outputs.branches != ''
+        env:
+          BRANCHES: ${{ steps.targets.outputs.branches }}
+        run: |
+          fetched=""
+          for branch in $BRANCHES; do
+            if git fetch --depth=1 origin "+refs/heads/${branch}:refs/backport-targets/${branch}"; then
+              fetched="${fetched:+$fetched }${branch}"
+            elif (( $? == 128 )); then
+              echo "- \`${branch}\`: GitHub could not find this branch." >> "$RUNNER_TEMP/backport-problems"
+            else
+              echo "- \`${branch}\`: could not fetch this branch after four attempts." >> "$RUNNER_TEMP/backport-problems"
+            fi
+          done
+          echo "branches=${fetched}" >> "$GITHUB_OUTPUT"
+
       # The check further down decides whether the run is red, not these steps.
       - name: Open the patch pull request
         id: backport
-        if: steps.targets.outputs.branches != ''
+        if: steps.fetched.outputs.branches != ''
         continue-on-error: true
         timeout-minutes: 30
         env: &backport_env
-          BACKPORT_TARGETS: ${{ steps.targets.outputs.branches }}
+          BACKPORT_TARGETS: ${{ steps.fetched.outputs.branches }}
         uses: korthout/backport-action@v5
         with: &backport_inputs
           github_token: ${{ steps.app.outputs.token || github.token }}
           pull_title: ${{ steps.title.outputs.patch_title }}
           # Every target is in this list, so the action does not read the labels itself.
-          target_branches: ${{ steps.targets.outputs.branches }}
+          target_branches: ${{ steps.fetched.outputs.branches }}
           label_pattern: ''
           # A merge from main in the pull request is not part of the fix. By default the action refuses
           # the whole pull request because of it.
@@ -331,7 +347,7 @@ jobs:
         id: prepare_retry
         if: steps.backport.outcome == 'failure'
         env:
-          BRANCHES: ${{ steps.targets.outputs.branches }}
+          BRANCHES: ${{ steps.fetched.outputs.branches }}
           PULL_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           rm -f .git/index.lock
@@ -363,7 +379,8 @@ jobs:
           PULL_NUMBER: ${{ github.event.pull_request.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TARGETS_FOUND: ${{ steps.targets.outcome == 'success' }}
-          BRANCHES: ${{ steps.targets.outputs.branches }}
+          FETCH_INTERRUPTED: ${{ steps.targets.outputs.branches != '' && steps.fetched.outcome != 'success' }}
+          BRANCHES: ${{ steps.fetched.outputs.branches }}
           # The action's own account: "<branch>=true" or "<branch>=false" for each target. A target it
           # left out had nothing to do, as long as the action got to the end ("true" or "false" here).
           RESULTS: ${{ steps.backport_again.outputs.was_successful_by_target || steps.backport.outputs.was_successful_by_target }}
@@ -377,13 +394,12 @@ jobs:
           refused=()
           if [[ "$TARGETS_FOUND" != "true" ]]; then
             echo "- The run stopped before it knew which branches to backport to." >> "$problems"
+          elif [[ "$FETCH_INTERRUPTED" == "true" ]]; then
+            echo "- The run stopped before it finished fetching the target branches." >> "$problems"
           fi
 
           for branch in $BRANCHES; do
             if grep -Fxq "${branch}=true" <<< "$RESULTS"; then
-              continue
-            elif [[ -n "$FINISHED" ]] && ! grep -Fxq "${branch}=false" <<< "$RESULTS"; then
-              echo "::notice::Nothing to backport to ${branch}: it already has the changes or a patch pull request, or this pull request only holds merge commits."
               continue
             fi
 
@@ -391,13 +407,17 @@ jobs:
             if ! number="$(retry gh pr list --state all --base "$branch" \
                 --head "backport-${PULL_NUMBER}-to-${branch}" --json number,state,isCrossRepository \
                 --jq '[.[] | select((.isCrossRepository | not) and .state != "CLOSED") | .number] | max // empty')"; then
-              echo "- \`${branch}\`: the backport stopped with an error, and GitHub did not answer when asked whether its patch pull request exists." >> "$problems"
+              echo "- \`${branch}\`: GitHub did not answer when asked whether its patch pull request exists." >> "$problems"
             elif [[ -n "$number" ]]; then
               echo "The patch pull request for ${branch} is #${number}."
             elif grep -Fxq "${branch}=false" <<< "$RESULTS"; then
               echo "::error::The backport to ${branch} was not created."
               refused+=("$branch")
               failed=1
+            # v5 omits skips even when a different target failed. In that case a complete
+            # result must also name at least one failed target.
+            elif [[ "$FINISHED" == true ]] || { [[ "$FINISHED" == false ]] && grep -q '=false$' <<< "$RESULTS"; }; then
+              echo "::notice::Nothing to backport to ${branch}: it already has the changes, or this pull request only holds merge commits."
             else
               echo "- \`${branch}\`: the backport stopped with an error before its patch pull request was opened." >> "$problems"
             fi
